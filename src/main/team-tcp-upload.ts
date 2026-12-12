@@ -1,0 +1,343 @@
+import { randomBytes } from "node:crypto";
+import { connect, createServer, type Server, type Socket } from "node:net";
+import { networkInterfaces } from "node:os";
+import { type DynamicRecord, isDynamicRecord, isNumber, isString } from "@openbot/contracts/runtime-values";
+
+// Fast path for client-to-host file uploads over a private tailnet (Tailscale, 100.64.0.0/10).
+// WebRTC data channels stay the control path: the client asks for TCP in its file-open frame,
+// the host answers in its first file-ack with a one-time token for a listener bound to its
+// tailnet address, and the client streams the bytes over plain TCP inside the encrypted tailnet,
+// split into up to MAX_STREAMS parallel connections so one stream's loss or delay spike does not
+// stall the whole file.
+// The host feeds the bytes through the same chunk checks and acknowledgements as WebRTC chunks,
+// and any failure falls back to the WebRTC data channel from the last acknowledged byte.
+
+export type TcpUploadMode = "offer" | "request" | "off";
+
+export interface TcpUploadOffer {
+  host: string;
+  port: number;
+  token: string;
+}
+
+const TOKEN_BYTES = 32;
+const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
+const TOKEN_LIFETIME_MILLISECONDS = 60_000;
+const HEADER_LIMIT_BYTES = 128;
+const IDLE_MILLISECONDS = 15_000;
+const LISTENER_IDLE_MILLISECONDS = 5 * 60_000;
+const CONNECT_MILLISECONDS = 2_000;
+const READ_BYTES = 256 * 1024;
+export const MAX_STREAMS = 8;
+const STREAM_MIN_BYTES = 512 * 1024;
+
+export function tcpUploadsEnabled(environment: NodeJS.ProcessEnv = process.env): boolean {
+  return environment.OPENBOT_LAG_TCP_UPLOAD !== "0";
+}
+
+export function isTailnetAddress(address: string): boolean {
+  const ipv4 = address.startsWith("::ffff:") ? address.slice(7) : address;
+  const parts = ipv4.split(".");
+  if (parts.length !== 4 || parts.some((part) => !/^\d{1,3}$/u.test(part) || Number(part) > 255)) return false;
+  const [first, second] = parts.map(Number);
+  return first === 100 && second !== undefined && second >= 64 && second <= 127;
+}
+
+export function tailnetAddress(interfaces: ReturnType<typeof networkInterfaces> = networkInterfaces()): string | null {
+  for (const addresses of Object.values(interfaces)) {
+    for (const item of addresses ?? []) {
+      if (item.family === "IPv4" && !item.internal && isTailnetAddress(item.address)) return item.address;
+    }
+  }
+  return null;
+}
+
+// Where the fast path may run. Production uses the tailnet only; tests use loopback.
+export interface TcpUploadNetwork {
+  localAddress(): string | null;
+  allows(address: string): boolean;
+}
+
+export const tailnetUploadNetwork: TcpUploadNetwork = {
+  localAddress: () => tailnetAddress(),
+  allows: isTailnetAddress,
+};
+
+export function parseTcpUploadOffer(
+  value: unknown,
+  network: TcpUploadNetwork = tailnetUploadNetwork,
+): TcpUploadOffer | null {
+  if (!isDynamicRecord(value)) return null;
+  const { host, port, token } = value;
+  if (!isString(host) || !network.allows(host)) return null;
+  if (!isNumber(port) || !Number.isInteger(port) || port < 1 || port > 65_535) return null;
+  if (!isString(token) || !TOKEN_PATTERN.test(token)) return null;
+  return { host, port, token };
+}
+
+function jsonRecord(text: string): DynamicRecord | null {
+  try {
+    const parsed = JSON.parse(text);
+    return isDynamicRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// The extra fields ride on standard control frames; peers without this fork ignore them.
+export function requestsTcpUpload(fileOpen: string): boolean {
+  return jsonRecord(fileOpen)?.tcpUpload === 1;
+}
+
+export function tcpUploadOfferOf(
+  fileAck: string,
+  network: TcpUploadNetwork = tailnetUploadNetwork,
+): TcpUploadOffer | null {
+  return parseTcpUploadOffer(jsonRecord(fileAck)?.tcp, network);
+}
+
+export function withTcpUploadRequest(fileOpen: string): string {
+  const record = jsonRecord(fileOpen);
+  return record ? JSON.stringify({ ...record, tcpUpload: 1 }) : fileOpen;
+}
+
+export function withTcpUploadOffer(fileAck: string, offer: TcpUploadOffer): string {
+  const record = jsonRecord(fileAck);
+  return record ? JSON.stringify({ ...record, tcp: offer }) : fileAck;
+}
+
+// Contiguous ranges that cover [offset, size): one per connection.
+export function uploadRanges(offset: number, size: number): Array<{ start: number; end: number }> {
+  const remaining = size - offset;
+  if (remaining <= 0) return [];
+  const count = Math.min(MAX_STREAMS, Math.max(1, Math.ceil(remaining / STREAM_MIN_BYTES)));
+  return Array.from({ length: count }, (_, index) => ({
+    start: offset + Math.floor((remaining * index) / count),
+    end: offset + Math.floor((remaining * (index + 1)) / count),
+  }));
+}
+
+export interface TcpUploadConnection {
+  peerId: string;
+  transferId: string;
+  start: number;
+  end: number;
+  socket: Socket;
+  head: Buffer;
+}
+
+// Host side: one listener on the tailnet address, single-use tokens per transfer.
+export class TcpUploadListener {
+  readonly #onUpload: (connection: TcpUploadConnection) => void;
+  readonly #network: TcpUploadNetwork;
+  readonly #tokens = new Map<
+    string,
+    { peerId: string; transferId: string; uses: number; timer: ReturnType<typeof setTimeout> }
+  >();
+  #server: Server | null = null;
+  #listening: Promise<{ host: string; port: number } | null> | null = null;
+  #idleTimer: ReturnType<typeof setTimeout> | null = null;
+  #closed = false;
+
+  constructor(onUpload: (connection: TcpUploadConnection) => void, network: TcpUploadNetwork = tailnetUploadNetwork) {
+    this.#onUpload = onUpload;
+    this.#network = network;
+  }
+
+  async offer(peerId: string, transferId: string): Promise<TcpUploadOffer | null> {
+    if (this.#closed) return null;
+    const address = await this.#listen();
+    if (!address || this.#closed) return null;
+    const token = randomBytes(TOKEN_BYTES).toString("base64url");
+    const timer = setTimeout(() => {
+      this.#tokens.delete(token);
+      this.#scheduleIdleClose();
+    }, TOKEN_LIFETIME_MILLISECONDS);
+    timer.unref?.();
+    this.#tokens.set(token, { peerId, transferId, uses: 0, timer });
+    this.#clearIdleClose();
+    return { host: address.host, port: address.port, token };
+  }
+
+  close(): void {
+    this.#closed = true;
+    this.#clearIdleClose();
+    for (const { timer } of this.#tokens.values()) clearTimeout(timer);
+    this.#tokens.clear();
+    this.#server?.close();
+    this.#server = null;
+    this.#listening = null;
+  }
+
+  #listen(): Promise<{ host: string; port: number } | null> {
+    if (this.#listening) return this.#listening;
+    const host = this.#network.localAddress();
+    if (!host) return Promise.resolve(null);
+    const server = createServer({ pauseOnConnect: true }, (socket) => this.#accept(socket));
+    this.#server = server;
+    this.#listening = new Promise((resolve) => {
+      server.once("error", () => {
+        if (this.#server === server) {
+          this.#server = null;
+          this.#listening = null;
+        }
+        resolve(null);
+      });
+      server.listen({ host, port: 0, exclusive: true }, () => {
+        const address = server.address();
+        resolve(typeof address === "object" && address ? { host, port: address.port } : null);
+      });
+    });
+    return this.#listening;
+  }
+
+  #accept(socket: Socket): void {
+    if (this.#closed || !this.#network.allows(socket.remoteAddress ?? "")) {
+      socket.destroy();
+      return;
+    }
+    socket.setNoDelay(true);
+    socket.setTimeout(IDLE_MILLISECONDS, () => socket.destroy());
+    socket.on("error", () => socket.destroy());
+    let header = Buffer.alloc(0);
+    const onData = (piece: Buffer) => {
+      header = Buffer.concat([header, piece]);
+      const end = header.indexOf(0x0a);
+      if (end < 0) {
+        if (header.byteLength > HEADER_LIMIT_BYTES) socket.destroy();
+        return;
+      }
+      socket.off("data", onData);
+      socket.pause();
+      const [token = "", startText = "", endText = ""] = header.subarray(0, end).toString("utf8").split(" ");
+      const entry = TOKEN_PATTERN.test(token) ? this.#tokens.get(token) : undefined;
+      const start = Number(startText);
+      const stop = Number(endText);
+      if (!entry || !Number.isSafeInteger(start) || !Number.isSafeInteger(stop) || start < 0 || stop <= start) {
+        socket.destroy();
+        return;
+      }
+      entry.uses += 1;
+      if (entry.uses >= MAX_STREAMS) {
+        clearTimeout(entry.timer);
+        this.#tokens.delete(token);
+        this.#scheduleIdleClose();
+      }
+      this.#onUpload({
+        peerId: entry.peerId,
+        transferId: entry.transferId,
+        start,
+        end: stop,
+        socket,
+        head: header.subarray(end + 1),
+      });
+    };
+    socket.on("data", onData);
+    socket.resume();
+  }
+
+  #scheduleIdleClose(): void {
+    if (this.#tokens.size > 0 || this.#idleTimer || !this.#server) return;
+    this.#idleTimer = setTimeout(() => {
+      this.#idleTimer = null;
+      if (this.#tokens.size > 0) return;
+      this.#server?.close();
+      this.#server = null;
+      this.#listening = null;
+    }, LISTENER_IDLE_MILLISECONDS);
+    this.#idleTimer.unref?.();
+  }
+
+  #clearIdleClose(): void {
+    if (this.#idleTimer) clearTimeout(this.#idleTimer);
+    this.#idleTimer = null;
+  }
+}
+
+// Client side: send [offset, size) over parallel connections and wait for every "ok" line,
+// which the host writes only after that range passed its chunk checks.
+export async function sendTcpUpload(input: {
+  offer: TcpUploadOffer;
+  offset: number;
+  size: number;
+  read: (offset: number, length: number) => Promise<Uint8Array>;
+  cancelled: () => boolean;
+}): Promise<void> {
+  const sockets = new Set<Socket>();
+  const failures: Error[] = [];
+  await Promise.all(
+    uploadRanges(input.offset, input.size).map((range) =>
+      sendRange({ ...input, ...range, sockets }).catch((error: unknown) => {
+        failures.push(error instanceof Error ? error : new Error(String(error)));
+        for (const socket of sockets) socket.destroy();
+      }),
+    ),
+  );
+  const [failure] = failures;
+  if (failure) throw failure;
+}
+
+function sendRange(input: {
+  offer: TcpUploadOffer;
+  start: number;
+  end: number;
+  read: (offset: number, length: number) => Promise<Uint8Array>;
+  cancelled: () => boolean;
+  sockets: Set<Socket>;
+}): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let reply = "";
+    const socket = connect({ host: input.offer.host, port: input.offer.port });
+    input.sockets.add(socket);
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(connectTimer);
+      input.sockets.delete(socket);
+      if (error) {
+        socket.destroy();
+        reject(error);
+      } else {
+        socket.end();
+        resolve();
+      }
+    };
+    const connectTimer = setTimeout(() => finish(new Error("TCP upload connect timed out.")), CONNECT_MILLISECONDS);
+    socket.setNoDelay(true);
+    socket.on("error", (error) => finish(error));
+    socket.on("close", () => finish(new Error("TCP upload closed before the host confirmed it.")));
+    socket.on("data", (piece: Buffer) => {
+      reply += piece.toString("utf8");
+      if (reply.includes("\n")) {
+        if (reply.startsWith("ok\n")) finish();
+        else finish(new Error("The host refused the TCP upload."));
+      }
+    });
+    socket.once("connect", () => {
+      clearTimeout(connectTimer);
+      socket.setTimeout(IDLE_MILLISECONDS, () => finish(new Error("TCP upload stalled.")));
+      void (async () => {
+        socket.write(`${input.offer.token} ${input.start} ${input.end}\n`);
+        for (let offset = input.start; offset < input.end; ) {
+          if (settled) return;
+          if (input.cancelled()) throw new Error("TCP upload cancelled.");
+          const length = Math.min(READ_BYTES, input.end - offset);
+          const bytes = await input.read(offset, length);
+          if (bytes.byteLength !== length) throw new Error("The upload source changed.");
+          offset += length;
+          if (!socket.write(bytes))
+            await new Promise<void>((done) => {
+              const release = () => {
+                socket.off("drain", release);
+                socket.off("close", release);
+                done();
+              };
+              socket.on("drain", release);
+              socket.on("close", release);
+            });
+        }
+      })().catch((error: unknown) => finish(error instanceof Error ? error : new Error(String(error))));
+    });
+  });
+}
