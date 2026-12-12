@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import type { EventEmitter } from "node:events";
 import { createWriteStream } from "node:fs";
 import { type FileHandle, mkdir, open, readFile, rm } from "node:fs/promises";
+import type { Socket } from "node:net";
 import { basename, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -16,14 +17,33 @@ import {
   type TeamProtocolV2FileControlFrame,
 } from "@openbot/contracts/team-protocol/v2";
 import { sourceText } from "@openbot/i18n/source";
+import { createOpenBotLogger } from "@openbot/logging";
 import { Deferred, Effect, Result, Semaphore } from "effect";
 import { sha256File } from "../backend/file-hash";
 import { recordRestartActivity } from "../backend/restart-activity";
 import { RemoteWorkflowError, remoteCall, remoteDecode, toRemoteWorkflowError } from "./remote-service-effects";
+import {
+  requestsTcpUpload,
+  sendTcpUpload,
+  type TcpUploadConnection,
+  TcpUploadListener,
+  type TcpUploadMode,
+  type TcpUploadNetwork,
+  type TcpUploadOffer,
+  tailnetUploadNetwork,
+  tcpUploadOfferOf,
+  tcpUploadsEnabled,
+  withTcpUploadOffer,
+  withTcpUploadRequest,
+} from "./team-tcp-upload";
 import type { TeamWebRtcBridge } from "./team-webrtc-bridge";
+
+const logger = createOpenBotLogger("team-file-transfer");
 
 const FILE_CHUNK_BYTES = 60 * 1024;
 const FILE_PART_BYTES = FILE_CHUNK_BYTES * 16;
+const TCP_ACK_WAIT_MILLISECONDS = 15_000;
+const TCP_RANGE_BUFFER_BYTES = 4 * 1024 * 1024;
 const ACK_INTERVAL_BYTES = 1024 * 1024;
 const TRANSFER_RESUME_MILLISECONDS = 10 * 60_000;
 const STOPPED_WATCH_MILLISECONDS = 60_000;
@@ -57,6 +77,48 @@ interface IncomingTransfer {
   file: FileHandle;
   received: number;
   lastAcknowledged: number;
+  openedAt: number;
+  via: "webrtc" | "tcp";
+}
+
+interface TcpRange {
+  start: number;
+  end: number;
+  fedTo: number;
+  pending: Buffer[];
+  pendingBytes: number;
+  socket: Socket;
+  done: boolean;
+}
+
+interface TcpSession {
+  peerId: string;
+  key: string;
+  transfer: IncomingTransfer;
+  ranges: TcpRange[];
+  pumping: boolean;
+  again: boolean;
+  failed: boolean;
+}
+
+function takePending(range: TcpRange, limit: number): Buffer {
+  const parts: Buffer[] = [];
+  const total = Math.min(limit, range.pendingBytes);
+  let needed = total;
+  while (needed > 0) {
+    const head = range.pending.shift();
+    if (!head) break;
+    if (head.byteLength > needed) {
+      parts.push(head.subarray(0, needed));
+      range.pending.unshift(head.subarray(needed));
+      needed = 0;
+    } else {
+      parts.push(head);
+      needed -= head.byteLength;
+    }
+  }
+  range.pendingBytes -= total;
+  return Buffer.concat(parts, total);
 }
 
 interface OutgoingTransfer {
@@ -74,6 +136,7 @@ interface OutgoingTransfer {
   cancelled: Error | null;
   onProgress?: ((acknowledged: number, size: number) => void) | undefined;
   requestId?: string | undefined;
+  tcpOffer?: TcpUploadOffer | null;
 }
 
 interface IncomingWatch {
@@ -128,6 +191,10 @@ export class TeamWebRtcFileTransfer {
   #lastFrame: Deferred.Deferred<void> | null = null;
   readonly #connectedPeers = new Set<string>();
   readonly #stateWaiters = new Set<() => void>();
+  readonly #tcpMode: TcpUploadMode;
+  readonly #tcpNetwork: TcpUploadNetwork;
+  #tcpListener: TcpUploadListener | null = null;
+  readonly #tcpSessions = new Map<string, TcpSession>();
   #stopped = false;
 
   constructor(
@@ -135,8 +202,12 @@ export class TeamWebRtcFileTransfer {
     directory: string,
     resumeMilliseconds = TRANSFER_RESUME_MILLISECONDS,
     acceptPeer: (peerId: string) => boolean = () => true,
+    tcpUploads: TcpUploadMode = "off",
+    tcpNetwork: TcpUploadNetwork = tailnetUploadNetwork,
   ) {
     this.#bridge = bridge;
+    this.#tcpMode = tcpUploadsEnabled() ? tcpUploads : "off";
+    this.#tcpNetwork = tcpNetwork;
     this.#directory = directory;
     this.#resumeMilliseconds = resumeMilliseconds;
     this.#acceptPeer = acceptPeer;
@@ -489,6 +560,9 @@ export class TeamWebRtcFileTransfer {
   readonly stop = Effect.fn("TeamFileTransfer.stop")(function* (this: TeamWebRtcFileTransfer) {
     this.#stopped = true;
     this.#writingAbort.abort();
+    this.#tcpListener?.close();
+    this.#tcpListener = null;
+    for (const session of [...this.#tcpSessions.values()]) this.#failTcpSession(session);
     for (const waiter of this.#waiters.values()) {
       clearTimeout(waiter.timer);
       waiter.reject(new Error(sourceText("error.remote.fileTransportStopped")));
@@ -529,10 +603,14 @@ export class TeamWebRtcFileTransfer {
     data: string | ArrayBuffer,
   ): void => {
     if (channel !== "files" || !this.#connectedPeers.has(peerId) || !this.#acceptPeer(peerId)) return;
+    void this.#enqueueData(peerId, data);
+  };
+
+  #enqueueData(peerId: string, data: string | ArrayBuffer): Promise<void> {
     const previous = this.#lastFrame;
     const done = Deferred.makeUnsafe<void>();
     this.#lastFrame = done;
-    void Effect.runPromise(
+    return Effect.runPromise(
       this.#owned(
         (previous ? Deferred.await(previous) : Effect.void).pipe(
           Effect.andThen(
@@ -546,7 +624,7 @@ export class TeamWebRtcFileTransfer {
         ),
       ),
     ).catch(() => undefined);
-  };
+  }
 
   readonly #handleData = Effect.fn("TeamFileTransfer.handleData")(function* (
     this: TeamWebRtcFileTransfer,
@@ -595,11 +673,17 @@ export class TeamWebRtcFileTransfer {
           this.#scheduleExpiration(key);
           return;
         }
-        yield* this.#startIncoming(peerId, frame);
+        yield* this.#startIncoming(
+          peerId,
+          frame,
+          this.#tcpMode === "offer" && frame.size > 0 && requestsTcpUpload(data),
+        );
       } else if (frame.type === "file-ack") {
         const outgoing = this.#outgoing.get(key);
         if (!outgoing || frame.receivedThrough > outgoing.size) return;
         if (frame.receivedThrough < outgoing.acknowledged && !outgoing.awaitingOpenReply) return;
+        if (outgoing.awaitingOpenReply && this.#tcpMode === "request")
+          outgoing.tcpOffer = tcpUploadOfferOf(data, this.#tcpNetwork);
         if (frame.receivedThrough > outgoing.acknowledged) outgoing.lastProgressAt = Date.now();
         outgoing.awaitingOpenReply = false;
         outgoing.acknowledged = frame.receivedThrough;
@@ -629,6 +713,9 @@ export class TeamWebRtcFileTransfer {
           return yield* new RemoteWorkflowError({ cause: error });
         }
         this.#incoming.delete(key);
+        logger.info(
+          `Received a ${transfer.size}-byte file over ${transfer.via} in ${Date.now() - transfer.openedAt} ms.`,
+        );
         const completed = {
           peerId,
           transferId: transfer.transferId,
@@ -703,6 +790,7 @@ export class TeamWebRtcFileTransfer {
     this: TeamWebRtcFileTransfer,
     peerId: string,
     frame: FileOpenFrame,
+    tcpRequested = false,
   ): Effect.fn.Return<void, RemoteWorkflowError> {
     const key = transferKey(peerId, frame.transferId);
     yield* remoteCall(() => mkdir(this.#directory, { recursive: true, mode: 0o700 }));
@@ -720,14 +808,134 @@ export class TeamWebRtcFileTransfer {
       file,
       received: 0,
       lastAcknowledged: 0,
+      openedAt: Date.now(),
+      via: "webrtc",
     });
     this.#scheduleExpiration(key);
-    yield* this.#bridge.send(
-      peerId,
-      "files",
-      encodeTeamProtocolV2Frame({ version: 2, type: "file-ack", transferId: frame.transferId, receivedThrough: 0 }),
-    );
+    const ack = encodeTeamProtocolV2Frame({
+      version: 2,
+      type: "file-ack",
+      transferId: frame.transferId,
+      receivedThrough: 0,
+    });
+    const offer =
+      tcpRequested && !this.#stopped
+        ? yield* remoteCall(() => this.#tcpUploadListener().offer(peerId, frame.transferId)).pipe(
+            Effect.catch(() => Effect.succeed(null)),
+          )
+        : null;
+    yield* this.#bridge.send(peerId, "files", offer ? withTcpUploadOffer(ack, offer) : ack);
   });
+
+  #tcpUploadListener(): TcpUploadListener {
+    this.#tcpListener ??= new TcpUploadListener((connection) => this.#receiveTcpUpload(connection), this.#tcpNetwork);
+    return this.#tcpListener;
+  }
+
+  // Host side: each TCP connection carries one contiguous range of the file. Ranges are buffered
+  // until the bytes before them are in, then fed in order through the same serialized chunk
+  // handler as WebRTC chunks, so offsets, writes, acks and the final hash check stay unchanged.
+  #receiveTcpUpload({ peerId, transferId, start, end, socket, head }: TcpUploadConnection): void {
+    const key = transferKey(peerId, transferId);
+    const transfer = this.#incoming.get(key);
+    if (!transfer || this.#stopped || end > transfer.size) {
+      socket.destroy();
+      return;
+    }
+    let session = this.#tcpSessions.get(key);
+    if (session && session.transfer !== transfer) {
+      this.#failTcpSession(session);
+      session = undefined;
+    }
+    if (!session) {
+      session = { peerId, key, transfer, ranges: [], pumping: false, again: false, failed: false };
+      this.#tcpSessions.set(key, session);
+    }
+    if (session.ranges.some((range) => start < range.end && range.start < end)) {
+      socket.destroy();
+      return;
+    }
+    transfer.via = "tcp";
+    const owner = session;
+    const range: TcpRange = { start, end, fedTo: start, pending: [], pendingBytes: 0, socket, done: false };
+    owner.ranges.push(range);
+    const take = (piece: Buffer) => {
+      if (range.done || owner.failed) return;
+      if (range.fedTo + range.pendingBytes + piece.byteLength > range.end) {
+        this.#failTcpSession(owner);
+        return;
+      }
+      if (piece.byteLength > 0) {
+        range.pending.push(piece);
+        range.pendingBytes += piece.byteLength;
+      }
+      if (range.pendingBytes >= TCP_RANGE_BUFFER_BYTES) socket.pause();
+      this.#pumpTcpSession(owner);
+    };
+    socket.on("data", take);
+    socket.on("end", () => {
+      if (!range.done && range.fedTo + range.pendingBytes < range.end) this.#failTcpSession(owner);
+    });
+    socket.on("close", () => {
+      if (!range.done) this.#failTcpSession(owner);
+    });
+    take(head);
+    socket.resume();
+  }
+
+  #pumpTcpSession(session: TcpSession): void {
+    if (session.pumping) {
+      session.again = true;
+      return;
+    }
+    session.pumping = true;
+    void (async () => {
+      do {
+        session.again = false;
+        for (;;) {
+          if (session.failed) return;
+          const { transfer } = session;
+          const range = session.ranges.find(
+            (item) =>
+              !item.done &&
+              item.fedTo <= transfer.received &&
+              item.pendingBytes > 0 &&
+              (item.pendingBytes >= FILE_CHUNK_BYTES || item.fedTo + item.pendingBytes === item.end),
+          );
+          if (!range) break;
+          if (this.#stopped || !this.#connectedPeers.has(session.peerId) || !this.#acceptPeer(session.peerId))
+            throw new Error("The TCP upload peer is gone.");
+          const offset = range.fedTo;
+          const bytes = takePending(range, FILE_CHUNK_BYTES);
+          const chunk = encodeTeamProtocolV2FileChunk({ transferId: transfer.transferId, offset, bytes });
+          const frame = new Uint8Array(chunk.byteLength);
+          frame.set(chunk);
+          await this.#enqueueData(session.peerId, frame.buffer);
+          if (this.#incoming.get(session.key) !== transfer || transfer.received < offset + bytes.byteLength)
+            throw new Error("The TCP upload transfer ended.");
+          range.fedTo = offset + bytes.byteLength;
+          if (range.pendingBytes < TCP_RANGE_BUFFER_BYTES && range.socket.isPaused()) range.socket.resume();
+          if (range.fedTo === range.end) {
+            range.done = true;
+            range.socket.end("ok\n");
+          }
+        }
+      } while (session.again);
+      if (session.ranges.every((range) => range.done) && this.#tcpSessions.get(session.key) === session)
+        this.#tcpSessions.delete(session.key);
+    })()
+      .catch(() => this.#failTcpSession(session))
+      .finally(() => {
+        session.pumping = false;
+      });
+  }
+
+  #failTcpSession(session: TcpSession): void {
+    if (session.failed) return;
+    session.failed = true;
+    for (const range of session.ranges) range.socket.destroy();
+    if (this.#tcpSessions.get(session.key) === session) this.#tcpSessions.delete(session.key);
+  }
 
   #admitWaitingOpensLater(): void {
     if (this.#waitingOpens.size === 0 || this.#stopped) return;
@@ -831,23 +1039,22 @@ export class TeamWebRtcFileTransfer {
       const generation = transfer.acknowledgementGeneration;
       transfer.awaitingOpenReply = true;
       const attempt = yield* Effect.gen({ self: this }, function* () {
-        yield* this.#bridge.send(
-          transfer.peerId,
-          "files",
-          encodeTeamProtocolV2Frame(
-            {
-              version: 2,
-              type: "file-open",
-              transferId: transfer.transferId,
-              name: transfer.name,
-              size: transfer.size,
-              mimeType: transfer.mimeType,
-              sha256: transfer.sha256,
-              ...(transfer.requestId === undefined ? {} : { requestId: transfer.requestId }),
-            },
-            transfer.requestId !== undefined,
-          ),
+        const open = encodeTeamProtocolV2Frame(
+          {
+            version: 2,
+            type: "file-open",
+            transferId: transfer.transferId,
+            name: transfer.name,
+            size: transfer.size,
+            mimeType: transfer.mimeType,
+            sha256: transfer.sha256,
+            ...(transfer.requestId === undefined ? {} : { requestId: transfer.requestId }),
+          },
+          transfer.requestId !== undefined,
         );
+        const askTcp = this.#tcpMode === "request" && transfer.size > 0 && this.#tcpNetwork.localAddress() !== null;
+        transfer.tcpOffer = null;
+        yield* this.#bridge.send(transfer.peerId, "files", askTcp ? withTcpUploadRequest(open) : open);
         yield* this.#waitUntilEffect(
           () =>
             Boolean(transfer.cancelled) ||
@@ -855,6 +1062,11 @@ export class TeamWebRtcFileTransfer {
             !this.#connectedPeers.has(transfer.peerId),
           transfer.lastProgressAt + this.#resumeMilliseconds,
         );
+        if (transfer.cancelled) return yield* new RemoteWorkflowError({ cause: transfer.cancelled });
+        if (!this.#connectedPeers.has(transfer.peerId)) return false;
+        const offer = transfer.tcpOffer ?? null;
+        transfer.tcpOffer = null;
+        if (offer && transfer.acknowledged < transfer.size) yield* this.#sendOverTcpEffect(transfer, offer);
         if (transfer.cancelled) return yield* new RemoteWorkflowError({ cause: transfer.cancelled });
         if (!this.#connectedPeers.has(transfer.peerId)) return false;
         for (let start = transfer.acknowledged; start < transfer.size; start += FILE_PART_BYTES) {
@@ -900,6 +1112,38 @@ export class TeamWebRtcFileTransfer {
       ).pipe(Effect.catch(() => Effect.void));
     }
     return yield* new RemoteWorkflowError({ cause: new Error(sourceText("error.remote.fileResumeFailed")) });
+  });
+
+  // Client side: try the tailnet TCP fast path; on any failure the caller resumes over WebRTC
+  // from the last acknowledged byte.
+  readonly #sendOverTcpEffect = Effect.fn("TeamFileTransfer.sendOverTcp")(function* (
+    this: TeamWebRtcFileTransfer,
+    transfer: OutgoingTransfer,
+    offer: TcpUploadOffer,
+  ): Effect.fn.Return<void> {
+    const startedAt = Date.now();
+    const offset = transfer.acknowledged;
+    const sent = yield* remoteCall(() =>
+      sendTcpUpload({
+        offer,
+        offset,
+        size: transfer.size,
+        read: transfer.read,
+        cancelled: () => Boolean(transfer.cancelled) || this.#stopped,
+      }),
+    ).pipe(Effect.result);
+    if (Result.isFailure(sent)) {
+      logger.warn(`The TCP upload failed after ${Date.now() - startedAt} ms; continuing over WebRTC.`);
+      return;
+    }
+    yield* this.#waitUntilEffect(
+      () =>
+        Boolean(transfer.cancelled) ||
+        transfer.acknowledged === transfer.size ||
+        !this.#connectedPeers.has(transfer.peerId),
+      Math.min(transfer.lastProgressAt + this.#resumeMilliseconds, Date.now() + TCP_ACK_WAIT_MILLISECONDS),
+    ).pipe(Effect.catch(() => Effect.void));
+    logger.info(`Sent ${transfer.size - offset} bytes over TCP in ${Date.now() - startedAt} ms.`);
   });
 
   #waitUntilEffect(predicate: () => boolean, deadline: number): Effect.Effect<void, RemoteWorkflowError> {

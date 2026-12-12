@@ -349,6 +349,7 @@ export class TeamWebRtcClientTransport extends EventEmitter<TeamWebRtcClientTran
       options.transferDirectory,
       undefined,
       (peerId) => this.#active.get(peerId)?.connected === true,
+      "request",
     );
     options.bridge.on("connected", this.#onConnected);
     options.bridge.on("disconnected", this.#onDisconnected);
