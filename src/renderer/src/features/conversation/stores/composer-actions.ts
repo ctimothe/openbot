@@ -53,17 +53,25 @@ export interface VoiceSend {
 }
 
 export interface PastePreview {
+  // Also the upload's progress id, so progress events find the preview.
   id: string;
   draftKey: string;
   name: string;
   url: string;
+  size: number;
+  sent: number | null;
+  rate: number | null;
 }
 
 const PASTE_PREVIEW_DELAY_MS = 150;
 
-async function readPastePreviews(files: readonly File[], draftKey: string): Promise<PastePreview[]> {
+async function readPastePreviews(
+  files: readonly File[],
+  ids: readonly string[],
+  draftKey: string,
+): Promise<PastePreview[]> {
   const previews = await Promise.all(
-    files.map(async (file) => {
+    files.map(async (file, index) => {
       const type = rasterImageMimeType(file.name);
       if (!type) return null;
       const url = await new Promise<string | null>((resolve) => {
@@ -72,7 +80,8 @@ async function readPastePreviews(files: readonly File[], draftKey: string): Prom
         reader.onerror = () => resolve(null);
         reader.readAsDataURL(new Blob([file], { type }));
       });
-      return url ? { id: crypto.randomUUID(), draftKey, name: file.name, url } : null;
+      const id = ids[index] ?? crypto.randomUUID();
+      return url ? { id, draftKey, name: file.name, url, size: file.size, sent: null, rate: null } : null;
     }),
   );
   return previews.filter((preview) => preview !== null);
@@ -85,9 +94,9 @@ export function pastePreviewTracker(draftKey: string, setPastePreviews: SetPaste
   let timer: ReturnType<typeof setTimeout> | undefined;
   const ids = new Set<string>();
   return {
-    onAccepted(files: readonly File[]): void {
+    onAccepted(files: readonly File[], progressIds: readonly string[] = []): void {
       timer = setTimeout(() => {
-        void readPastePreviews(files, draftKey).then((ready) => {
+        void readPastePreviews(files, progressIds, draftKey).then((ready) => {
           if (!importing || ready.length === 0) return;
           for (const preview of ready) ids.add(preview.id);
           setPastePreviews((current) => [...current, ...ready]);
@@ -171,7 +180,7 @@ export async function importPastedFiles(
   files: ReadonlyArray<File | Promise<File>>,
   attached: () => number,
   importData: (data: AttachmentDataInput[]) => Promise<DraftAttachment[]>,
-  onAccepted?: (files: readonly File[]) => void,
+  onAccepted?: (files: readonly File[], progressIds: readonly string[]) => void,
 ): Promise<DraftAttachment[]> {
   const originals = await Promise.all(files);
   if (originals.length + attached() > INPUT_LIMITS.attachments)
@@ -180,11 +189,13 @@ export async function importPastedFiles(
     throw new Error(t("error.attachment.fileTooLarge"));
   if (originals.reduce((total, file) => total + file.size, 0) > ATTACHMENT_LIMITS.totalBytes)
     throw new Error(t("error.attachment.totalTooLarge"));
-  onAccepted?.(originals);
+  const progressIds = originals.map(() => crypto.randomUUID());
+  onAccepted?.(originals, progressIds);
   const data = await Promise.all(
-    originals.map(async (file) => ({
+    originals.map(async (file, index) => ({
       name: file.name,
       mimeType: file.type,
+      progressId: progressIds[index] ?? crypto.randomUUID(),
       bytes: new Uint8Array(
         await file.arrayBuffer().catch(() => {
           throw new Error(t("error.attachment.unavailable"));

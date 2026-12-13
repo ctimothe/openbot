@@ -6,6 +6,7 @@ import type {
 } from "@openbot/contracts/ipc";
 import { sourceText } from "@openbot/i18n/source";
 import type { AttachmentDownloadState, AttachmentDownloads } from "@openbot/ui/features/conversation/AttachmentCards";
+import { createTransferRates } from "@openbot/ui/features/conversation/transfer-rate";
 import { normalizeMessage } from "@openbot/user-errors/reference";
 import { createStore, onCleanup } from "solid-js";
 
@@ -40,16 +41,29 @@ export function createAttachmentDownloads<Target>(options: {
   const [tracked, setTracked] = createStore<Record<string, TrackedDownload>>({});
   const running = new Map<string, Promise<void>>();
   const initial = options.calls();
+  const rates = createTransferRates((key, rate) => {
+    if (tracked[key]?.state.phase !== "downloading") return false;
+    setTracked((draft) => {
+      const state = draft[key]?.state;
+      if (state?.phase === "downloading") state.rate = rate;
+    });
+    return true;
+  });
   const unsubscribe = initial.subscribe?.((progress) => {
     const key = downloadKey(progress.serverId, progress.attachmentId);
+    if (tracked[key]?.state.phase !== "downloading") return;
     setTracked((draft) => {
       const state = draft[key]?.state;
       if (state?.phase !== "downloading") return;
       state.received = progress.received;
       state.total = progress.total;
     });
+    rates.progress(key, progress.received);
   });
-  onCleanup(() => unsubscribe?.());
+  onCleanup(() => {
+    unsubscribe?.();
+    rates.dispose();
+  });
 
   function open(attachment: AttachmentSummary, action: FileAction, onError?: (error: unknown) => void): Promise<void> {
     const serverId = options.serverId();
@@ -63,8 +77,9 @@ export function createAttachmentDownloads<Target>(options: {
       serverId !== LOCAL_SERVER_ID && calls.subscribe !== undefined && current?.state.phase !== "downloading";
     if (shows) {
       setTracked((draft) => {
-        draft[key] = { action, state: { phase: "downloading", received: 0, total: attachment.size } };
+        draft[key] = { action, state: { phase: "downloading", received: 0, total: attachment.size, rate: null } };
       });
+      rates.start(key);
     }
     const request = calls
       .open({ attachmentId: attachment.id, action, ...(shows ? { size: attachment.size } : {}) })

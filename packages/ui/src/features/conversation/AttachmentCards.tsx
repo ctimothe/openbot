@@ -33,7 +33,9 @@ export function thumbnailLimitFor(source: AttachmentMediaSource, attachment: Att
   return source.thumbnailLimitFor?.(attachment) ?? source.thumbnailLimit;
 }
 
-export type AttachmentDownloadState = { phase: "downloading"; received: number; total: number } | { phase: "failed" };
+export type AttachmentDownloadState =
+  | { phase: "downloading"; received: number; total: number; rate?: number | null | undefined }
+  | { phase: "failed" };
 
 export interface AttachmentDownloads {
   state(attachmentId: string): AttachmentDownloadState | undefined;
@@ -94,11 +96,15 @@ export function AttachmentCards(props: {
     if (isMissing(attachment)) return t("attachment.notFound");
     const state = download(attachment);
     if (state?.phase === "failed") return t("attachment.downloadFailed");
-    if (state?.phase === "downloading")
-      return t("attachment.downloadProgress", {
+    if (state?.phase === "downloading") {
+      const amount = t("attachment.downloadProgress", {
         received: format.fileSizeAmount(state.received, state.total),
         total: format.fileSize(state.total),
       });
+      const rate = state.rate ?? null;
+      if (rate === null) return amount;
+      return `${amount} · ${t("preview.panel.transfer.speed", { size: format.fileSize(Math.round(rate)) })}`;
+    }
     return format.fileSize(attachment.size);
   };
   const mediaPreload = (attachment: AttachmentSummary) => {
@@ -323,7 +329,11 @@ export function AttachmentCards(props: {
 export function fileBadge(attachment: AttachmentSummary): string {
   if (attachment.previewKind === "pdf") return "PDF";
   if (attachment.previewKind === "text") return "TXT";
-  return attachment.name.split(".").at(-1)?.slice(0, 4).toUpperCase() || "FILE";
+  return fileBadgeText(attachment.name);
+}
+
+export function fileBadgeText(name: string): string {
+  return name.split(".").at(-1)?.slice(0, 4).toUpperCase() || "FILE";
 }
 
 function AttachmentFileIcon() {

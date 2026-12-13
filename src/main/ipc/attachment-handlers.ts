@@ -529,6 +529,7 @@ const uploadRemoteImports = Effect.fn("AttachmentIpc.uploadRemoteImports")(funct
       name: basename(item.name),
       mimeType: item.mimeType,
       bytes: item.bytes,
+      progressId: item.progressId,
     })),
   ];
   return yield* uploadRemoteFiles(remoteServers, serverId, files, input.requestId);
@@ -537,10 +538,10 @@ const uploadRemoteImports = Effect.fn("AttachmentIpc.uploadRemoteImports")(funct
 function uploadRemoteFiles(
   remoteServers: AttachmentIpcDependencies["remoteServers"],
   serverId: string,
-  files: { name: string; mimeType: string; bytes: Uint8Array }[],
+  files: { name: string; mimeType: string; bytes: Uint8Array; progressId?: string | undefined }[],
   requestId?: string,
 ) {
-  const progressId = files.length === 1 ? requestId : undefined;
+  const sharedProgressId = files.length === 1 ? requestId : undefined;
   return remoteDecode(() => {
     if (files.some((file) => file.bytes.byteLength > ATTACHMENT_LIMITS.fileBytes)) {
       throw new Error(sourceText("error.attachment.fileTooLarge"));
@@ -552,7 +553,14 @@ function uploadRemoteFiles(
     Effect.andThen(
       Effect.forEach(
         files,
-        (file) => remoteServers.uploadAttachment(file.name, file.mimeType, file.bytes, serverId, progressId),
+        (file) =>
+          remoteServers.uploadAttachment(
+            file.name,
+            file.mimeType,
+            file.bytes,
+            serverId,
+            file.progressId ?? sharedProgressId,
+          ),
         { concurrency: "unbounded" },
       ),
     ),

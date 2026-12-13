@@ -58,6 +58,8 @@ export interface AttachmentDataInput {
   name: string;
   mimeType: string;
   bytes: Uint8Array;
+  // Upload progress for this file arrives as an attachment import progress event with this request id.
+  progressId?: string;
 }
 
 export interface ImportAttachmentsInput {

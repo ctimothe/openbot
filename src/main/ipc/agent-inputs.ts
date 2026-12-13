@@ -936,7 +936,14 @@ export function parseImportAttachments(value: unknown): ImportAttachmentsInput {
     ) {
       throw new Error("Invalid attachment data.");
     }
-    return { name: item.name, mimeType: item.mimeType, bytes: item.bytes };
+    return {
+      name: item.name,
+      mimeType: item.mimeType,
+      bytes: item.bytes,
+      ...(item.progressId === undefined
+        ? {}
+        : { progressId: requireString(item.progressId, "progressId", INPUT_LIMITS.identifier) }),
+    };
   });
   return {
     paths: value.paths,

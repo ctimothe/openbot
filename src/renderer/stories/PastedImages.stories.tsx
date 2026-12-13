@@ -38,12 +38,29 @@ const brief: DraftAttachment = {
 const pendingScreenshot: ComposerPendingImage = { id: "pending", name: "image.png", url: desktopScreenshot };
 
 const MB = 1024 * 1024;
+const uploadingScreenshot: ComposerPendingImage = {
+  ...pendingScreenshot,
+  id: "uploading",
+  size: 3.8 * MB,
+  sent: 2.1 * MB,
+  rate: 1.4 * MB,
+};
 const uploadingArchive: ComposerUploadFile = {
   key: "archive",
   uploadId: "archive",
   name: "customer-interviews-transcripts-2026-10.zip",
   size: 96.2 * MB,
   sent: 39.4 * MB,
+  rate: 11.3 * MB,
+  error: null,
+};
+const uploadingVideo: ComposerUploadFile = {
+  key: "video",
+  uploadId: "video",
+  name: "screen-recording.mov",
+  size: 48.6 * MB,
+  sent: 0.6 * MB,
+  rate: null,
   error: null,
 };
 const startingPhoto: ComposerUploadFile = {
@@ -160,7 +177,15 @@ export const ComposerWhileImageAdds: Story = {
 };
 
 export const ComposerWhileFilesUpload: Story = {
-  render: () => <Composer attachments={[brief]} uploads={[uploadingArchive, startingPhoto]} text="" width="760px" />,
+  render: () => (
+    <Composer
+      attachments={[brief]}
+      pending={[uploadingScreenshot]}
+      uploads={[uploadingArchive, uploadingVideo, startingPhoto]}
+      text=""
+      width="900px"
+    />
+  ),
 };
 
 export const ComposerUploadFailed: Story = {

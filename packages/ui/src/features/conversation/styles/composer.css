@@ -1247,8 +1247,28 @@
   color: var(--openbot-danger-text);
 }
 
-.composer-upload-ring {
-  width: 28px;
+.composer-attachment[data-upload="uploading"]:has(.composer-upload-bar) {
+  width: 260px;
+}
+
+.composer-upload-detail {
+  font-variant-numeric: tabular-nums;
+}
+
+.composer-upload-bar {
+  position: absolute;
+  inset-inline: var(--openbot-radius-lg);
+  bottom: 3px;
+  width: auto;
+}
+
+.composer-upload-bar .ui-progress-track {
+  height: 2px;
+  background: var(--openbot-border);
+}
+
+.composer-upload-bar .ui-progress-fill {
+  background: var(--openbot-accent);
 }
 
 .composer-upload-failed-icon {

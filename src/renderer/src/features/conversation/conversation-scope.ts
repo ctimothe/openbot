@@ -26,6 +26,7 @@ import { awaitingReplyEnded } from "@openbot/ui/features/conversation/AwaitingRe
 import type { QuoteRequest } from "@openbot/ui/features/conversation/ComposerEditor";
 import type { AgentThreadVoice } from "@openbot/ui/features/conversation/threads/AgentThreadView";
 import { MAIN_THREAD_ID } from "@openbot/ui/features/conversation/threads/thread-types";
+import { createTransferRates } from "@openbot/ui/features/conversation/transfer-rate";
 import { currentText } from "@openbot/ui/text";
 import { prefersReducedMotion, usesTouchLayout } from "@openbot/ui/utils";
 import { appendVoiceTranscript } from "@openbot/ui/voice-recording";
@@ -77,7 +78,7 @@ import {
 import type { SkillSuggestionSaveResult } from "./SkillSuggestionChatCard";
 import { createActivityStore } from "./stores/activity-store";
 import { createBrowserStore } from "./stores/browser-store";
-import { createComposerActions } from "./stores/composer-actions";
+import { createComposerActions, type PastePreview } from "./stores/composer-actions";
 import { conversationOwnerId, createComposerStore, currentConversationTarget } from "./stores/composer-store";
 import { createMcpServersStore } from "./stores/mcp-servers-store";
 import { createMessageActions, draftWithPageContext, draftWithPageText } from "./stores/message-actions";
@@ -1894,9 +1895,22 @@ export function createConversationViewScope(props: ConversationProps) {
 
   onSettled(() => {
     const importSounds = createAttachmentImportSounds();
+    const pastePreviewFor = (id: string) => pastePreviews().find((preview) => preview.id === id);
+    const updatePastePreview = (id: string, patch: Partial<Pick<PastePreview, "sent" | "rate">>) =>
+      setPastePreviews((current) => current.map((preview) => (preview.id === id ? { ...preview, ...patch } : preview)));
+    const pasteRates = createTransferRates((id, rate) => {
+      const preview = pastePreviewFor(id);
+      if (!preview) return false;
+      if (preview.rate !== rate) updatePastePreview(id, { rate });
+      return true;
+    });
     const unsubscribeImport = conversationRuntime(props).agent.onAttachmentImport((event) => {
       if (event.type === "progress") {
         attachmentUploads.progress(event.requestId, event.sent);
+        if (pastePreviewFor(event.requestId)) {
+          updatePastePreview(event.requestId, { sent: event.sent });
+          pasteRates.progress(event.requestId, event.sent);
+        }
         return;
       }
       const retried = event.type === "started" ? attachmentUploads.get(event.requestId) : undefined;
@@ -2078,6 +2092,7 @@ export function createConversationViewScope(props: ConversationProps) {
       scrollResizeObserver?.disconnect();
       scrollResizeObserver = undefined;
       unsubscribeImport();
+      pasteRates.dispose();
       importSounds.dispose();
       keyboardTarget.removeEventListener("keydown", escapeListener);
       keyboardWindow.removeEventListener("keydown", closeActiveRemoteBrowserTab);

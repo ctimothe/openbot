@@ -604,9 +604,9 @@ interface NamedFile {
   name: string;
 }
 
+// Pasted files report progress under their own ids, so listeners skip ids they do not know.
 listen(IPC_ENDPOINTS.attachmentImports.importProgress, (value) => {
-  const progress = decodeAttachmentImportProgress(value);
-  if (attachmentImportFiles.has(progress.requestId)) emitAttachmentImport({ type: "progress", ...progress });
+  emitAttachmentImport({ type: "progress", ...decodeAttachmentImportProgress(value) });
 });
 
 async function importFiles(files: File[]): Promise<void> {
