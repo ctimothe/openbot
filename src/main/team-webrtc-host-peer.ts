@@ -157,7 +157,10 @@ import {
   TEAM_PROTOCOL_V10,
   TEAM_PROTOCOL_V10_ABSENT_LIMIT,
 } from "@openbot/contracts/team-protocol/v10";
-import { FILE_REQUEST_ID_CAPABILITY } from "@openbot/contracts/team-protocol/webrtc-framing";
+import {
+  FILE_REQUEST_ID_CAPABILITY,
+  TAILNET_DOWNLOAD_CAPABILITY,
+} from "@openbot/contracts/team-protocol/webrtc-framing";
 import { WORKFLOW_SPOT_CONTROL } from "@openbot/contracts/team-protocol/workflow-presence-v1";
 import { sourceText } from "@openbot/i18n/source";
 import { createOpenBotLogger } from "@openbot/logging";
@@ -964,6 +967,7 @@ export class TeamWebRtcHostPeer {
               return answer;
             }
             const { transferId, size } = yield* this.#files.sendStream(peerId, {
+              allowDownload: input.client === "desktop" && peerCapabilities.has(TAILNET_DOWNLOAD_CAPABILITY),
               name,
               mimeType,
               body: response.body ?? [],

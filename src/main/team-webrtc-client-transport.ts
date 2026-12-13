@@ -39,7 +39,10 @@ import { TEAM_PROTOCOL_V9 } from "@openbot/contracts/team-protocol/v9";
 import { encodeTeamProtocolV9WebRtcHttpRequest } from "@openbot/contracts/team-protocol/v9-webrtc-adapter";
 import { hasTeamProtocolV10Lists, TEAM_PROTOCOL_V10 } from "@openbot/contracts/team-protocol/v10";
 import { decodeTeamProtocolV10WebRtcHttpResponse } from "@openbot/contracts/team-protocol/v10-webrtc-adapter";
-import { FILE_REQUEST_ID_CAPABILITY } from "@openbot/contracts/team-protocol/webrtc-framing";
+import {
+  FILE_REQUEST_ID_CAPABILITY,
+  TAILNET_DOWNLOAD_CAPABILITY,
+} from "@openbot/contracts/team-protocol/webrtc-framing";
 import { WORKFLOW_SPOT_CONTROL, type WorkflowSpotControl } from "@openbot/contracts/team-protocol/workflow-presence-v1";
 import { sourceText } from "@openbot/i18n/source";
 import { remoteWorkspaceReadTimeout, startRemoteRequestDeadline } from "@openbot/team-client/remote-recovery";
@@ -634,7 +637,9 @@ export class TeamWebRtcClientTransport extends EventEmitter<TeamWebRtcClientTran
               ...teamCapabilityLists(
                 capabilityProtocol,
                 teamCapabilitiesForProtocol(capabilityProtocol).filter(
-                  (capability) => capability !== FILE_REQUEST_ID_CAPABILITY,
+                  (capability) =>
+                    capability !== FILE_REQUEST_ID_CAPABILITY &&
+                    (capability !== TAILNET_DOWNLOAD_CAPABILITY || this.#files.canDownloadDirectly()),
                 ),
               ),
               ...(bodyTransferId ? { bodyTransferId } : {}),
