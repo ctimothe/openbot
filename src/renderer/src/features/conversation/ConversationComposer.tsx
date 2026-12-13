@@ -225,6 +225,7 @@ export function ConversationComposer() {
         name: file.name,
         size: file.size,
         sent: upload.files.length === 1 ? upload.sent : null,
+        rate: upload.files.length === 1 ? upload.rate : null,
         error: upload.error,
       })),
     ),

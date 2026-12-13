@@ -20,6 +20,8 @@ export interface ComposerUploadFile {
   name: string;
   size: number;
   sent: number | null;
+  // Bytes per second over the last few seconds; null until it can be measured.
+  rate?: number | null | undefined;
   error: string | null;
 }
 
@@ -179,7 +181,10 @@ function ComposerUploadChip(props: {
     const { error, sent, size } = props.upload;
     if (error !== null) return error || t("composer.upload.failed");
     if (sent === null) return format.fileSize(size);
-    return t("composer.upload.progress", { sent: format.fileSize(sent), total: format.fileSize(size) });
+    const amount = t("composer.upload.progress", { sent: format.fileSize(sent), total: format.fileSize(size) });
+    const rate = props.upload.rate ?? null;
+    if (rate === null) return amount;
+    return `${amount} · ${t("preview.panel.transfer.speed", { size: format.fileSize(Math.round(rate)) })}`;
   };
   const uploadingLabel = () => t("composer.upload.uploading", { name: props.upload.name });
   const progress = (fallback?: JSX.Element) => (

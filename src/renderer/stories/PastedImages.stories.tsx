@@ -48,6 +48,7 @@ const uploadingArchive: ComposerUploadFile = {
   name: "customer-interviews-transcripts-2026-10.zip",
   size: 96.2 * MB,
   sent: 39.4 * MB,
+  rate: 11.3 * MB,
   error: null,
 };
 const startingPhoto: ComposerUploadFile = {
