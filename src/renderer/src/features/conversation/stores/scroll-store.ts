@@ -411,7 +411,10 @@ export function createScrollStore(deps: ScrollStoreDeps) {
 
   function updateHistoryBoundary(element = deps.elements.scrollElement()): boolean {
     const followsLatest = deps.sticky.getStickToLatest();
-    const firstRow = untrack(messageVirtualizer.getVirtualItems)[0]?.index ?? 0;
+    const firstRow = Math.max(
+      untrack(messageVirtualizer.getVirtualItems)[0]?.index ?? 0,
+      messageVirtualizer.firstDrawnIndex(),
+    );
     const reached =
       chatHistoryBoundaryReached(element, firstRow, followsLatest) && (!followsLatest || currentRowsRendered(element));
     setAtHistoryBoundary(reached);
