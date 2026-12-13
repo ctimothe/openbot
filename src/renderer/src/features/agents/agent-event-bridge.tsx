@@ -75,6 +75,7 @@ import {
   withListedPrompts,
   withoutAttention,
 } from "./agent-runtime-snapshot";
+import { clearAgentSending } from "./agent-sends";
 import { useAgents } from "./agents-context";
 import { agentsPort } from "./agents-port";
 import { showMcpStartFailureToast } from "./mcp-start-failure-toast";
@@ -309,6 +310,11 @@ export function AgentEventBridge() {
         return;
       }
       case "queue-changed":
+        if (
+          event.snapshot.hold ||
+          event.snapshot.deliveries.some((delivery) => delivery.status === "starting" || delivery.status === "running")
+        )
+          clearAgentSending(activeServerId(), event.snapshot.agentId);
         queueSnapshotRequests.set(event.snapshot.agentId, (queueSnapshotRequests.get(event.snapshot.agentId) ?? 0) + 1);
         setQueues((current) =>
           sameData(current[event.snapshot.agentId], event.snapshot)
@@ -343,6 +349,7 @@ export function AgentEventBridge() {
         setBrowserControlState(event.state);
         return;
       case "turn-started":
+        clearAgentSending(activeServerId(), event.agentId);
         completedTurnByAgent.delete(event.agentId);
         if (isMainThread(event.agentId, event.threadId))
           errorBanners.noteTurnStarted(composerDraftKey({ agentId: event.agentId, serverId: activeServerId() }));
@@ -357,6 +364,7 @@ export function AgentEventBridge() {
         if (soundLevel(event.agentId) === "all" && !platform.secondaryWindow) prepareCompletionSound();
         return;
       case "turn-completed": {
+        clearAgentSending(activeServerId(), event.agentId);
         completedTurnByAgent.set(event.agentId, event.turnId);
         if (promptListRead !== "idle") endedDuringPromptListRead.add(`turn:${event.turnId}`);
         const bannerKey = composerDraftKey({ agentId: event.agentId, serverId: activeServerId() });

@@ -41,13 +41,36 @@ export interface TurnRuntime {
   providerAccountId?: string | undefined;
 }
 
+export type ActivityStoreProps = Pick<
+  ConversationProps,
+  | "activeTurnId"
+  | "activityDetail"
+  | "activityKind"
+  | "activityRunning"
+  | "agent"
+  | "approval"
+  | "browserTakeover"
+  | "channel"
+  | "contextState"
+  | "messages"
+  | "prompt"
+  | "queue"
+  | "responseStyle"
+  | "server"
+  | "turnStepLines"
+>;
+
 export interface ActivityStoreDeps {
-  props: ConversationProps;
+  props: ActivityStoreProps;
   activeDeliveries: () => Array<{ id: string; turnId?: string | null }>;
   shownMessages: () => readonly AgentMessage[];
   agentActivityLabels: Map<string, { activityId: string; label: AgentActivityLabel }>;
   turnRuntimes: Map<string, TurnRuntime>;
+  /** True while the user's own message to an idle agent is on its way, before the host reports the delivery. */
+  ownSendActive?: () => boolean;
 }
+
+export const SENDING_ACTIVITY_SUFFIX = ":sending";
 
 export function createActivityStore(deps: ActivityStoreDeps) {
   const [renderedAgentActivity, setRenderedAgentActivity] = createSignal<RenderedAgentActivity | null>(null);
@@ -65,6 +88,13 @@ export function createActivityStore(deps: ActivityStoreDeps) {
     if (hold?.reason !== "channel-task" || hold.agentId !== deps.props.agent?.id) return null;
     return deps.props.activeTurnId ? null : hold;
   });
+  // The host confirms a send with a delivery or a turn; until then the user's own send shows the dots.
+  // Once confirmed, the send stops counting so a quick reply does not leave the dots behind.
+  const ownSend = createMemo<{ active: boolean; confirmed: boolean }>((previous) => {
+    if (!deps.ownSendActive?.()) return { active: false, confirmed: false };
+    const confirmed = Boolean(deps.activeDeliveries()[0] || deps.props.activeTurnId);
+    return { active: true, confirmed: Boolean(previous?.confirmed) || confirmed };
+  });
   const activeActivityId = createMemo(() => {
     const agentId = deps.props.agent?.id;
     if (!agentId) return null;
@@ -75,6 +105,8 @@ export function createActivityStore(deps: ActivityStoreDeps) {
     if (queue?.welcome && queue.agentId === agentId) return `${agentId}:welcome`;
     const hold = heldByOwnChannelWork();
     if (hold) return `${agentId}:hold:${hold.channelId}`;
+    const send = ownSend();
+    if (send.active && !send.confirmed) return `${agentId}${SENDING_ACTIVITY_SUFFIX}`;
     const streamingMessage = streamingAgentMessage();
     if (!streamingMessage) return null;
     const current = untrack(renderedAgentActivity);
@@ -189,6 +221,10 @@ export function createActivityStore(deps: ActivityStoreDeps) {
     if (!agentId || !activityId) return null;
     const previous = deps.agentActivityLabels.get(agentId);
     if (previous?.activityId === activityId) return previous.label;
+    if (previous?.activityId === `${agentId}${SENDING_ACTIVITY_SUFFIX}`) {
+      deps.agentActivityLabels.set(agentId, { activityId, label: previous.label });
+      return previous.label;
+    }
     const label: AgentActivityLabel =
       !deps.props.channel && deps.props.responseStyle === "natural"
         ? "Thinking it through…"
@@ -240,11 +276,19 @@ export function createActivityStore(deps: ActivityStoreDeps) {
           activityId,
           agent,
           detail: untrack(activeActivityDetail),
-          since: current?.activityId === activityId ? current.since : Date.now(),
+          since:
+            current?.activityId === activityId || current?.activityId === `${agent?.id}${SENDING_ACTIVITY_SUFFIX}`
+              ? current.since
+              : Date.now(),
           phase: "active" as const,
           label,
         };
-        if (current?.agent?.id === agent?.id || opened || waitsForUser) {
+        if (
+          current?.agent?.id === agent?.id ||
+          opened ||
+          waitsForUser ||
+          activityId.endsWith(SENDING_ACTIVITY_SUFFIX)
+        ) {
           setAgentActivitySpaceReserved(true);
           setRenderedAgentActivity(nextActivity);
           return;

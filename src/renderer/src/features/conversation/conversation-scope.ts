@@ -46,6 +46,7 @@ import { actionToast } from "../../action-toast";
 import { matchesShortcut } from "../../keyboard-shortcut-preference";
 import { holdNativeBrowserPage, reserveNativeBrowserPageInset } from "../../native-browser-page";
 import { createScopeGuard } from "../../scope-lifetime";
+import { agentsSendingOn } from "../agents/agent-sends";
 import { serverSupportsCapability } from "../servers/server-capabilities";
 import { codexLiveAccess } from "../speech/codex-live-access";
 import { followDictatedChannelReply } from "../speech/speech-replies";
@@ -599,6 +600,16 @@ export function createConversationViewScope(props: ConversationProps) {
   const activity = createActivityStore({
     props,
     activeDeliveries,
+    ownSendActive: () => {
+      const target = currentTarget();
+      if (channel || !target) return false;
+      return (
+        agentsSendingOn(target.serverId).has(target.agentId) ||
+        currentPendingSends().some(
+          (send) => !send.queued && (send.state === "sending" || (send.state === "sent" && send.starting)),
+        )
+      );
+    },
     shownMessages: () => scroll.shownMessages(),
     agentActivityLabels: resources.agentActivityLabels,
     turnRuntimes: resources.turnRuntimes,

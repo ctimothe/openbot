@@ -8,12 +8,16 @@ import { useAgentTasks } from "../agent-tasks/agent-tasks-context";
 import { useConversation } from "../conversation/conversation-context";
 import { useServers } from "../servers/servers-context";
 import { attentionByAgent, keepEqualRecord } from "./agent-runtime-snapshot";
+import { agentsSendingOn } from "./agent-sends";
 import { agentThreadAttention, threadWaitsOf, withSideThreadAttention } from "./agent-thread-attention";
 import { useAgents } from "./agents-context";
 
+/** Stands in for a turn id while the user's message is on its way to an idle agent. */
+export const SENDING_TURN = "sending";
+
 export function createAgentActivity() {
   const { agentList, mutedAgentIds } = useAgents();
-  const { activeServerSupportsCapability } = useServers();
+  const { activeServerSupportsCapability, activeServerId } = useServers();
   const { activeTurns, subagentTurns, queues, failedTurns, usageLimits, pendingPrompts, pendingApprovals, approvals } =
     useTurns();
   const { unreadReplies, recentReplies } = useConversation();
@@ -29,6 +33,8 @@ export function createAgentActivity() {
       const subagentTurn = subagents[agent.id];
       if (subagentTurn && !turns[agent.id]) turns[agent.id] = subagentTurn;
     }
+    // The user's own message lights the agent up at once; the host's turn or queue replaces it.
+    for (const agentId of agentsSendingOn(activeServerId())) if (!turns[agentId]) turns[agentId] = SENDING_TURN;
     return keepPrevious(previous, turns);
   });
 
