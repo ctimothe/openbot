@@ -25,6 +25,7 @@ import { RemoteWorkflowError, remoteCall, remoteDecode, toRemoteWorkflowError } 
 import {
   connectDownload,
   DownloadSockets,
+  IDLE_MILLISECONDS,
   MAX_STREAMS,
   requestsTcpUpload,
   sendTcpUpload,
@@ -45,7 +46,7 @@ const logger = createOpenBotLogger("team-file-transfer");
 
 const FILE_CHUNK_BYTES = 60 * 1024;
 const TCP_ACK_WAIT_MILLISECONDS = 15_000;
-const TCP_RANGE_BUFFER_BYTES = 4 * 1024 * 1024;
+const TCP_RANGE_BUFFER_BYTES = 1024 * 1024;
 const ACK_INTERVAL_BYTES = 1024 * 1024;
 const TRANSFER_RESUME_MILLISECONDS = 10 * 60_000;
 const STOPPED_WATCH_MILLISECONDS = 60_000;
@@ -139,6 +140,7 @@ interface OutgoingTransfer {
   onProgress?: ((acknowledged: number, size: number) => void) | undefined;
   requestId?: string | undefined;
   allowDownload?: boolean | undefined;
+  activeSockets?: Set<Socket> | undefined;
   downloadAccepted?: boolean;
   tcpOffer?: TcpUploadOffer | null;
 }
@@ -197,6 +199,7 @@ export class TeamWebRtcFileTransfer {
   readonly #stateWaiters = new Set<() => void>();
   readonly #tcpMode: TcpUploadMode;
   readonly #tcpNetwork: TcpUploadNetwork;
+  readonly #retryDownloadsAfter = new Map<string, number>();
   #tcpListener: TcpUploadListener | null = null;
   readonly #tcpSessions = new Map<string, TcpSession>();
   #stopped = false;
@@ -221,7 +224,10 @@ export class TeamWebRtcFileTransfer {
 
   setPeerAuthenticated(peerId: string, authenticated: boolean): void {
     if (authenticated) this.#connectedPeers.add(peerId);
-    else this.#connectedPeers.delete(peerId);
+    else {
+      this.#connectedPeers.delete(peerId);
+      this.#retryDownloadsAfter.delete(peerId);
+    }
     this.#notifyStateChange();
   }
 
@@ -700,7 +706,11 @@ export class TeamWebRtcFileTransfer {
           outgoing.downloadAccepted = requestsTcpUpload(data);
         if (outgoing.awaitingOpenReply && this.#tcpMode === "request")
           outgoing.tcpOffer = tcpUploadOfferOf(data, this.#tcpNetwork);
-        if (frame.receivedThrough > outgoing.acknowledged) outgoing.lastProgressAt = Date.now();
+        if (frame.receivedThrough > outgoing.acknowledged) {
+          outgoing.lastProgressAt = Date.now();
+          // Later ranges can wait for earlier data. Progress belongs to the whole file.
+          for (const socket of outgoing.activeSockets ?? []) socket.setTimeout(IDLE_MILLISECONDS);
+        }
         outgoing.awaitingOpenReply = false;
         outgoing.acknowledged = frame.receivedThrough;
         outgoing.acknowledgementGeneration += 1;
@@ -782,6 +792,8 @@ export class TeamWebRtcFileTransfer {
         watch.onProgress(transfer.received, transfer.size);
     if (transfer.received === transfer.size || transfer.received - transfer.lastAcknowledged >= ACK_INTERVAL_BYTES) {
       transfer.lastAcknowledged = transfer.received;
+      const session = this.#tcpSessions.get(key);
+      if (session) for (const range of session.ranges) if (!range.done) range.socket.setTimeout(IDLE_MILLISECONDS);
       yield* this.#bridge.send(
         peerId,
         "files",
@@ -1073,6 +1085,7 @@ export class TeamWebRtcFileTransfer {
       transfer.awaitingOpenReply = true;
       const download =
         transfer.allowDownload &&
+        (this.#retryDownloadsAfter.get(transfer.peerId) ?? 0) <= Date.now() &&
         this.#outgoing.size <= 2 &&
         this.#tcpMode === "offer" &&
         transfer.size >= 128 * 1024 &&
@@ -1177,6 +1190,9 @@ export class TeamWebRtcFileTransfer {
     const sent = yield* remoteCall(async () =>
       sendTcpUpload({
         accepted: await download?.accept(),
+        track: (sockets) => {
+          transfer.activeSockets = sockets;
+        },
         offer,
         offset,
         size: transfer.size,
@@ -1188,7 +1204,10 @@ export class TeamWebRtcFileTransfer {
           !this.#acceptPeer(transfer.peerId),
       }),
     ).pipe(Effect.result);
+    transfer.activeSockets = undefined;
     if (Result.isFailure(sent)) {
+      if (download && !transfer.cancelled && this.#connectedPeers.has(transfer.peerId))
+        this.#retryDownloadsAfter.set(transfer.peerId, Date.now() + 60_000);
       logger.warn(`The TCP transfer failed after ${Date.now() - startedAt} ms; continuing over WebRTC.`);
       return;
     }

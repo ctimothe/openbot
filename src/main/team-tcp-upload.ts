@@ -25,7 +25,7 @@ const TOKEN_BYTES = 32;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 const TOKEN_LIFETIME_MILLISECONDS = 60_000;
 const HEADER_LIMIT_BYTES = 128;
-const IDLE_MILLISECONDS = 15_000;
+export const IDLE_MILLISECONDS = 15_000;
 const LISTENER_IDLE_MILLISECONDS = 5 * 60_000;
 const CONNECT_MILLISECONDS = 2_000;
 const READ_BYTES = 256 * 1024;
@@ -261,6 +261,7 @@ export class TcpUploadListener {
 // Client side: send [offset, size) over parallel connections and wait for every "ok" line,
 // which the host writes only after that range passed its chunk checks.
 export async function sendTcpUpload(input: {
+  track: (sockets: Set<Socket>) => void;
   accepted?: Map<number, Socket> | undefined;
   offer: TcpUploadOffer;
   offset: number;
@@ -269,6 +270,7 @@ export async function sendTcpUpload(input: {
   cancelled: () => boolean;
 }): Promise<void> {
   const sockets = new Set<Socket>();
+  input.track(sockets);
   const failures: Error[] = [];
   await Promise.all(
     uploadRanges(input.offset, input.size, input.offer.streams).map((range) =>

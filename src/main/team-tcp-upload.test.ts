@@ -103,7 +103,12 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
-async function upload(options: { hostNetwork: TcpUploadNetwork; clientMode: "request" | "off"; download?: boolean }) {
+async function upload(options: {
+  hostNetwork: TcpUploadNetwork;
+  clientMode: "request" | "off";
+  download?: boolean;
+  repeat?: boolean;
+}) {
   const directory = await mkdtemp(join(tmpdir(), "tcp-upload-"));
   directories.push(directory);
   const hostBridge = new FakeBridge();
@@ -146,6 +151,12 @@ async function upload(options: { hostNetwork: TcpUploadNetwork; clientMode: "req
       : await Effect.runPromise(client.send("peer", { name: "photo.png", mimeType: "image/png", bytes }));
     const received = await Effect.runPromise((options.download ? client : host).receive("peer", transferId, 10_000));
     const stored = await readFile(received.path);
+    if (options.repeat) {
+      const again = await Effect.runPromise(
+        host.sendStream("peer", { allowDownload: true, name: "second.mp4", mimeType: "video/mp4", body: [bytes] }),
+      );
+      await Effect.runPromise(client.receive("peer", again.transferId, 10000));
+    }
     return {
       matches: createHash("sha256").update(stored).digest("hex") === createHash("sha256").update(bytes).digest("hex"),
       clientBinaryFrames: options.download ? hostBridge.binaryFrames : clientBridge.binaryFrames,
@@ -196,6 +207,22 @@ describe("tailnet media downloads", () => {
     expect(result.matches).toBe(true);
     expect(result.clientBinaryFrames).toBe(0);
   });
+  it("skips a second direct attempt after a network failure", async () => {
+    let rejected = 0;
+    await upload({
+      hostNetwork: {
+        ...loopback(),
+        allows: () => {
+          rejected++;
+          return false;
+        },
+      },
+      clientMode: "request",
+      download: true,
+      repeat: true,
+    });
+    expect(rejected).toBe(uploadRanges(0, 3 * 1024 * 1024 + 12345, 24).length);
+  }, 10000);
   it("falls back after partial connection setup", async () => {
     let count = 0;
     const result = await upload({
