@@ -62,6 +62,7 @@ interface ScrollStickyState {
   setStickToLatest: (value: boolean) => void;
   getCurrentUnreadCount: () => number;
   followLatest: (element: HTMLDivElement) => void;
+  onRowsCommitted: (element: HTMLDivElement) => void;
   followReaderScroll: (element: HTMLDivElement) => void;
 }
 
@@ -92,7 +93,6 @@ export function createScrollStore(deps: ScrollStoreDeps) {
   const [newMessageCount, setNewMessageCount] = createSignal(0);
   const [usedPageIds, setUsedPageIds] = createSignal<ReadonlySet<string>>(new Set());
   let unreadVisibilityFrame: number | undefined;
-  let firstRenderedIndex = 0;
   let newMessages: NewMessageTally = { count: 0, anchorId: undefined };
   let talliedConversationIdentity: string | undefined;
 
@@ -405,18 +405,13 @@ export function createScrollStore(deps: ScrollStoreDeps) {
     stickToLatest: deps.sticky.getStickToLatest,
     followLatest: deps.sticky.followLatest,
     drawLatestFirst: deps.drawLatestFirst,
+    onRowsCommitted: deps.sticky.onRowsCommitted,
     onRowsDrawn: deps.sticky.followReaderScroll,
-    onChange: (instance) => {
-      const first = instance.getVirtualItems()[0];
-      if (!first) return;
-      firstRenderedIndex = first.index;
-      updateHistoryBoundary();
-    },
   });
 
   function updateHistoryBoundary(element = deps.elements.scrollElement()): boolean {
     const followsLatest = deps.sticky.getStickToLatest();
-    const firstRow = Math.max(firstRenderedIndex, messageVirtualizer.firstDrawnIndex());
+    const firstRow = untrack(messageVirtualizer.getVirtualItems)[0]?.index ?? 0;
     const reached =
       chatHistoryBoundaryReached(element, firstRow, followsLatest) && (!followsLatest || currentRowsRendered(element));
     setAtHistoryBoundary(reached);

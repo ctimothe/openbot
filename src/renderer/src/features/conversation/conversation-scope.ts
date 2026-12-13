@@ -1061,7 +1061,7 @@ export function createConversationViewScope(props: ConversationProps) {
   );
   const scroll = createScrollStore({
     props,
-    drawLatestFirst: () => !chatSearchOpen(),
+    drawLatestFirst: () => !chatSearchOpen() && !props.discontinuous && !props.messageFocusRequest,
     keepsLoadedRows: () => composer.replyTarget() !== undefined,
     markingRead,
     setMarkingRead,
@@ -1080,6 +1080,7 @@ export function createConversationViewScope(props: ConversationProps) {
       setStickToLatest,
       getCurrentUnreadCount: () => currentUnreadCount,
       followLatest: (element) => glideConversationBottom(element),
+      onRowsCommitted: (element) => followCommittedRows(element),
       followReaderScroll: (element) => followReaderScroll(element),
     },
   });
@@ -1740,8 +1741,16 @@ export function createConversationViewScope(props: ConversationProps) {
     return Math.min(bottom, cardTop);
   }
   function followConversationBottom(element: HTMLDivElement): void {
-    element.scrollTop = latestScrollTop(element);
+    const top = latestScrollTop(element);
+    if (Math.abs(element.scrollTop - top) > 0.5) element.scrollTop = top;
     messageVirtualizer.noteOpeningScrollWrite();
+  }
+  function followCommittedRows(element: HTMLDivElement): void {
+    if (props.loaded && stickToLatest && !props.discontinuous && !unreadOpening.holding) {
+      if (followAtOnce() || (!props.activeTurnId && answerStartFrame === undefined)) followConversationBottom(element);
+      else glideConversationBottom(element);
+    }
+    updateScrollFade(element);
   }
   function glideConversationBottom(element: HTMLDivElement): void {
     if (answerStartFrame !== undefined) return;
@@ -1814,9 +1823,6 @@ export function createConversationViewScope(props: ConversationProps) {
   function followAtOnce(): boolean {
     const now = performance.now();
     return now < chatGlideAfter || now < mediaSettleUntil;
-  }
-  function followJumps(element: HTMLDivElement): boolean {
-    return followAtOnce() || latestScrollTop(element) - element.scrollTop > element.clientHeight;
   }
   let mediaSettleUntil = 0;
   function mediaLoaded(): void {
@@ -2078,7 +2084,7 @@ export function createConversationViewScope(props: ConversationProps) {
         scrollElement !== undefined && scrollElement.scrollHeight - scrollElement.clientHeight > lastMaxScrollTop;
       const readerAbove = scrollElement !== undefined && readerAboveShrinkingContent(scrollElement);
       if (scrollElement && stickToLatest) {
-        if (!readerAbove) glideConversationBottom(scrollElement);
+        if (!readerAbove && props.loaded) followCommittedRows(scrollElement);
       } else if (scrollElement && unreadOpening.holding) {
         if (unreadOpening.settled && contentGrew && props.activeTurnId) {
           setStickToLatest(true);
@@ -2095,7 +2101,6 @@ export function createConversationViewScope(props: ConversationProps) {
     requestAnimationFrame(() => {
       if (!scrollElement) return;
       updateVirtualScrollMargin();
-      if (stickToLatest) followConversationBottom(scrollElement);
       updateScrollFade(scrollElement);
       updateUnreadDividerVisibility();
     });
@@ -2366,15 +2371,11 @@ export function createConversationViewScope(props: ConversationProps) {
       if (latestScrollFrame !== undefined) cancelAnimationFrame(latestScrollFrame);
       if (latestScrollSettleFrame !== undefined) cancelAnimationFrame(latestScrollSettleFrame);
       const followLatest = stickToLatest;
-      if (followLatest && unreadCount === 0 && scrollElement && followJumps(scrollElement)) {
-        updateVirtualScrollMargin();
-        followConversationBottom(scrollElement);
-      }
       latestScrollFrame = requestAnimationFrame(() => {
         latestScrollFrame = undefined;
         if (!scrollElement) return;
         updateVirtualScrollMargin();
-        if (followLatest) glideConversationBottom(scrollElement);
+        if (followLatest && stickToLatest) followCommittedRows(scrollElement);
         updateScrollFade(scrollElement);
         updateUnreadDividerVisibility();
         latestScrollSettleFrame = requestAnimationFrame(() => {
@@ -2980,6 +2981,16 @@ export function createConversationViewScope(props: ConversationProps) {
     updateVirtualScrollMargin();
     scrollResizeObserver?.observe(element);
   };
+  createEffect(
+    () => [props.loaded, props.loadingOlder, props.olderError],
+    () => {
+      queueMicrotask(() => {
+        if (!scrollElement?.isConnected) return;
+        updateVirtualScrollMargin();
+        followCommittedRows(scrollElement);
+      });
+    },
+  );
   const setUnreadMessagesDividerElement = (element: HTMLDivElement) => {
     unreadMessagesDivider = element;
   };
