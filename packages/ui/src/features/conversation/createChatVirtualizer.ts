@@ -21,6 +21,7 @@ interface ChatVirtualizerOptions<TScrollElement extends Element, TItemElement ex
   followLatest?: (element: TScrollElement) => void;
   onChange?: (virtualizer: Virtualizer<TScrollElement, TItemElement>) => void;
   drawLatestFirst?: () => boolean;
+  onRowsCommitted?: (element: TScrollElement) => void;
   onRowsDrawn?: (element: TScrollElement) => void;
 }
 
@@ -66,12 +67,20 @@ export function createChatVirtualizer<TScrollElement extends Element, TItemEleme
   const [totalSize, setTotalSize] = createSignal(initialCount * options.estimateSize(0));
   const stableItems = new Map<VirtualItem["key"], { item: VirtualItem; update: (next: VirtualItem) => void }>();
   const syncScrollEndThreshold = (instance: Virtualizer<TScrollElement, TItemElement>): void => {
-    instance.options.scrollEndThreshold = options.stickToLatest?.() === false ? -1 : SCROLL_END_THRESHOLD;
+    const followsLatest = options.stickToLatest?.();
+    instance.options.scrollEndThreshold = followsLatest === false ? -1 : SCROLL_END_THRESHOLD;
+    if (options.onRowsCommitted) {
+      const ownsAnchor = !untrack(virtualized) || followsLatest === true;
+      instance.options.anchorTo = ownsAnchor ? "start" : "end";
+      instance.shouldAdjustScrollPositionOnItemSizeChange = ownsAnchor ? () => false : undefined;
+    }
   };
   let itemKeys = "";
   let itemKey = options.getItemKey;
   let reportScrollOffset: ((offset: number, isScrolling: boolean) => void) | undefined;
   let virtualizerWriteUnread = false;
+  let marginAdjustment = 0;
+  let staticAnchor: { row: TItemElement; top: number } | undefined;
   const writeScroll = (
     offset: number,
     scroll: Parameters<typeof elementScroll>[1],
@@ -253,7 +262,26 @@ export function createChatVirtualizer<TScrollElement extends Element, TItemEleme
     refreshQueued = true;
     queueMicrotask(() => {
       refreshQueued = false;
-      refresh();
+      if (!options.onRowsCommitted) {
+        refresh();
+        return;
+      }
+      flush(refresh);
+      virtualizer._willUpdate();
+      const element = virtualizer.scrollElement;
+      if (!element) return;
+      if (!options.stickToLatest?.()) {
+        const rowAdjustment = staticAnchor?.row.isConnected
+          ? staticAnchor.row.getBoundingClientRect().top - staticAnchor.top
+          : 0;
+        if (rowAdjustment || marginAdjustment) {
+          element.scrollTop += rowAdjustment + marginAdjustment;
+          reportScrollOffset?.(element.scrollTop, virtualizer.isScrolling);
+        }
+      }
+      staticAnchor = undefined;
+      marginAdjustment = 0;
+      options.onRowsCommitted(element);
     });
   };
 
@@ -335,6 +363,23 @@ export function createChatVirtualizer<TScrollElement extends Element, TItemEleme
         drawnRowsVersion = rowsVersion;
         if (keptKeys) keepRows(rowsWithKeys(keptKeys, count));
         syncScrollEndThreshold(virtualizer);
+        const element = virtualizer.scrollElement;
+        if (options.onRowsCommitted && element && !options.stickToLatest?.()) {
+          if (!untrack(virtualized)) {
+            if (previousKeys !== keys && !keys.startsWith(`${previousKeys}\n`) && !staticAnchor) {
+              const viewportTop = element.getBoundingClientRect().top;
+              let anchor: { row: TItemElement; top: number } | undefined;
+              for (const row of virtualizer.elementsCache.values()) {
+                if (!row.isConnected) continue;
+                const bounds = row.getBoundingClientRect();
+                if (bounds.bottom <= viewportTop || (anchor && bounds.top >= anchor.top)) continue;
+                anchor = { row, top: bounds.top };
+              }
+              staticAnchor = anchor;
+            }
+            marginAdjustment += scrollMargin - virtualizer.options.scrollMargin;
+          } else if (previousKeys === keys) marginAdjustment += scrollMargin - virtualizer.options.scrollMargin;
+        }
         virtualizer.setOptions({
           ...virtualizer.options,
           followOnAppend: options.followLatest || options.stickToLatest?.() === false ? false : "auto",
@@ -349,7 +394,7 @@ export function createChatVirtualizer<TScrollElement extends Element, TItemEleme
             untrack(() => options.onChange?.(instance));
           },
         });
-        virtualizer._willUpdate();
+        if (!options.onRowsCommitted) virtualizer._willUpdate();
       });
       scheduleRefresh();
     },
@@ -359,7 +404,7 @@ export function createChatVirtualizer<TScrollElement extends Element, TItemEleme
 
   onSettled(() => {
     const cleanup = virtualizer._didMount();
-    virtualizer._willUpdate();
+    if (!options.onRowsCommitted) virtualizer._willUpdate();
     scheduleRefresh();
     const keepSelectedRows = () => keepRows(selectedRows());
     document.addEventListener("selectionchange", keepSelectedRows);
@@ -396,7 +441,7 @@ export function createChatVirtualizer<TScrollElement extends Element, TItemEleme
     drawAllRows: () => drawAllRows(),
     noteOpeningScrollWrite: () => {
       const element = options.getScrollElement();
-      if (element && drawFrom > 0) reportLiveScrollOffset(element);
+      if (element && (options.onRowsCommitted || drawFrom > 0)) reportLiveScrollOffset(element);
     },
   };
 }
