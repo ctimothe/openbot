@@ -110,6 +110,7 @@ async function upload(options: {
   hostMode?: TcpUploadMode;
   download?: boolean;
   size?: number;
+  repeat?: boolean;
 }) {
   const directory = await mkdtemp(join(tmpdir(), "tcp-upload-"));
   directories.push(directory);
@@ -165,6 +166,12 @@ async function upload(options: {
     const file = await Effect.runPromise(receiver.receive("peer", transferId, 10_000));
     watch.end(transferId);
     const stored = await readFile(file.path);
+    if (options.repeat) {
+      const again = await Effect.runPromise(
+        host.sendStream("peer", { allowDownload: true, name: "second.mp4", mimeType: "video/mp4", body: [bytes] }),
+      );
+      await Effect.runPromise(client.receive("peer", again.transferId, 10000));
+    }
     return {
       matches: createHash("sha256").update(stored).digest("hex") === createHash("sha256").update(bytes).digest("hex"),
       clientBinaryFrames: clientBridge.binaryFrames,
@@ -236,6 +243,22 @@ describe("tailnet media downloads", () => {
     expect(result.senderBinaryFrames).toBe(0);
     expect(result.received.at(-1)).toBe(3 * 1024 * 1024 + 12_345);
   });
+  it("skips a second direct attempt after a network failure", async () => {
+    let rejected = 0;
+    await upload({
+      hostNetwork: {
+        ...loopback(),
+        allows: () => {
+          rejected++;
+          return false;
+        },
+      },
+      clientMode: "request",
+      download: true,
+      repeat: true,
+    });
+    expect(rejected).toBe(uploadRanges(0, 3 * 1024 * 1024 + 12345, 24).length);
+  }, 10000);
   it("falls back after partial connection setup", async () => {
     let count = 0;
     const result = await upload({
