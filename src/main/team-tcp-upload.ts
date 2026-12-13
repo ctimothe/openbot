@@ -11,8 +11,18 @@ import { type DynamicRecord, isDynamicRecord, isNumber, isString } from "@openbo
 // stall the whole file.
 // The host feeds the bytes through the same chunk checks and acknowledgements as WebRTC chunks,
 // and any failure falls back to the WebRTC data channel from the last acknowledged byte.
+// The same path works in the other direction (host-to-client downloads) when both sides run
+// "both": the receiver always offers and the sender always asks.
 
-export type TcpUploadMode = "offer" | "request" | "off";
+export type TcpUploadMode = "offer" | "request" | "both" | "off";
+
+export function offersTcpUploads(mode: TcpUploadMode): boolean {
+  return mode === "offer" || mode === "both";
+}
+
+export function requestsTcpUploads(mode: TcpUploadMode): boolean {
+  return mode === "request" || mode === "both";
+}
 
 export interface TcpUploadOffer {
   host: string;
@@ -24,7 +34,13 @@ const TOKEN_BYTES = 32;
 const TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
 const TOKEN_LIFETIME_MILLISECONDS = 60_000;
 const HEADER_LIMIT_BYTES = 128;
-const IDLE_MILLISECONDS = 15_000;
+// The sender gives up on TCP when no range wrote a byte and the receiver acknowledged nothing for
+// this long. One range waiting for earlier ranges is normal and does not count as a stall.
+const STALL_MILLISECONDS = 8_000;
+const STALL_CHECK_MILLISECONDS = 500;
+const HEADER_MILLISECONDS = 15_000;
+// After the header the receiver keeps a paused range open while earlier ranges are fed.
+const RANGE_IDLE_MILLISECONDS = 60_000;
 const LISTENER_IDLE_MILLISECONDS = 5 * 60_000;
 const CONNECT_MILLISECONDS = 2_000;
 const READ_BYTES = 256 * 1024;
@@ -104,6 +120,18 @@ export function withTcpUploadRequest(fileOpen: string): string {
 export function withTcpUploadOffer(fileAck: string, offer: TcpUploadOffer): string {
   const record = jsonRecord(fileAck);
   return record ? JSON.stringify({ ...record, tcp: offer }) : fileAck;
+}
+
+// Bytes the receiver holds across all TCP ranges, including ranges it has not fed in order yet.
+// It rides on a file-ack so the sender can show live progress while parallel ranges arrive.
+export function withTcpArrival(fileAck: string, arrived: number): string {
+  const record = jsonRecord(fileAck);
+  return record ? JSON.stringify({ ...record, tcpArrived: arrived }) : fileAck;
+}
+
+export function tcpArrivalOf(fileAck: string, size: number): number | null {
+  const arrived = jsonRecord(fileAck)?.tcpArrived;
+  return isNumber(arrived) && Number.isSafeInteger(arrived) && arrived >= 0 && arrived <= size ? arrived : null;
 }
 
 // Contiguous ranges that cover [offset, size): one per connection.
@@ -197,7 +225,7 @@ export class TcpUploadListener {
       return;
     }
     socket.setNoDelay(true);
-    socket.setTimeout(IDLE_MILLISECONDS, () => socket.destroy());
+    socket.setTimeout(HEADER_MILLISECONDS, () => socket.destroy());
     socket.on("error", () => socket.destroy());
     let header = Buffer.alloc(0);
     const onData = (piece: Buffer) => {
@@ -217,6 +245,7 @@ export class TcpUploadListener {
         socket.destroy();
         return;
       }
+      socket.setTimeout(RANGE_IDLE_MILLISECONDS);
       entry.uses += 1;
       if (entry.uses >= MAX_STREAMS) {
         clearTimeout(entry.timer);
@@ -262,17 +291,40 @@ export async function sendTcpUpload(input: {
   size: number;
   read: (offset: number, length: number) => Promise<Uint8Array>;
   cancelled: () => boolean;
+  // Grows whenever the receiver confirms bytes; any change counts as progress.
+  acknowledged?: () => number;
 }): Promise<void> {
   const sockets = new Set<Socket>();
   const failures: Error[] = [];
-  await Promise.all(
-    uploadRanges(input.offset, input.size).map((range) =>
-      sendRange({ ...input, ...range, sockets }).catch((error: unknown) => {
-        failures.push(error instanceof Error ? error : new Error(String(error)));
-        for (const socket of sockets) socket.destroy();
-      }),
-    ),
-  );
+  const fail = (error: Error) => {
+    failures.push(error);
+    for (const socket of sockets) socket.destroy(error);
+  };
+  let activeAt = Date.now();
+  let acknowledged = input.acknowledged?.() ?? 0;
+  const touch = () => {
+    activeAt = Date.now();
+  };
+  const watchdog = setInterval(() => {
+    const current = input.acknowledged?.() ?? 0;
+    if (current !== acknowledged) {
+      acknowledged = current;
+      touch();
+    }
+    if (Date.now() - activeAt >= STALL_MILLISECONDS) fail(new Error("TCP upload stalled."));
+  }, STALL_CHECK_MILLISECONDS);
+  watchdog.unref?.();
+  try {
+    await Promise.all(
+      uploadRanges(input.offset, input.size).map((range) =>
+        sendRange({ ...input, ...range, sockets, touch }).catch((error: unknown) => {
+          fail(error instanceof Error ? error : new Error(String(error)));
+        }),
+      ),
+    );
+  } finally {
+    clearInterval(watchdog);
+  }
   const [failure] = failures;
   if (failure) throw failure;
 }
@@ -284,6 +336,7 @@ function sendRange(input: {
   read: (offset: number, length: number) => Promise<Uint8Array>;
   cancelled: () => boolean;
   sockets: Set<Socket>;
+  touch: () => void;
 }): Promise<void> {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -308,6 +361,7 @@ function sendRange(input: {
     socket.on("error", (error) => finish(error));
     socket.on("close", () => finish(new Error("TCP upload closed before the host confirmed it.")));
     socket.on("data", (piece: Buffer) => {
+      input.touch();
       reply += piece.toString("utf8");
       if (reply.includes("\n")) {
         if (reply.startsWith("ok\n")) finish();
@@ -316,7 +370,7 @@ function sendRange(input: {
     });
     socket.once("connect", () => {
       clearTimeout(connectTimer);
-      socket.setTimeout(IDLE_MILLISECONDS, () => finish(new Error("TCP upload stalled.")));
+      input.touch();
       void (async () => {
         socket.write(`${input.offer.token} ${input.start} ${input.end}\n`);
         for (let offset = input.start; offset < input.end; ) {
@@ -326,7 +380,8 @@ function sendRange(input: {
           const bytes = await input.read(offset, length);
           if (bytes.byteLength !== length) throw new Error("The upload source changed.");
           offset += length;
-          if (!socket.write(bytes))
+          input.touch();
+          if (!socket.write(bytes, () => input.touch()))
             await new Promise<void>((done) => {
               const release = () => {
                 socket.off("drain", release);
