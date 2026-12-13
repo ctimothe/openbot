@@ -50,8 +50,8 @@ const logger = createOpenBotLogger("team-file-transfer");
 const FILE_CHUNK_BYTES = 60 * 1024;
 const FILE_PART_BYTES = FILE_CHUNK_BYTES * 16;
 const TCP_ACK_WAIT_MILLISECONDS = 15_000;
-// 24 parallel ranges: keep the per-range reorder buffer small.
-const TCP_RANGE_BUFFER_BYTES = 1024 * 1024;
+// Let each negotiated range finish independently, even at the protocol file limit.
+const TCP_RANGE_BUFFER_BYTES = Math.ceil(TEAM_PROTOCOL_V2_MAX_FILE_BYTES / MAX_STREAMS);
 // Small enough for a live progress line (about 15 acks for a 4 MB picture), large enough to stay cheap.
 const ACK_INTERVAL_BYTES = 256 * 1024;
 const TCP_ARRIVAL_REPORT_BYTES = 256 * 1024;
