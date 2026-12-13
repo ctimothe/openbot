@@ -46,7 +46,8 @@ const logger = createOpenBotLogger("team-file-transfer");
 
 const FILE_CHUNK_BYTES = 60 * 1024;
 const TCP_ACK_WAIT_MILLISECONDS = 15_000;
-const TCP_RANGE_BUFFER_BYTES = 1024 * 1024;
+// Let each negotiated range finish independently, even at the protocol file limit.
+const TCP_RANGE_BUFFER_BYTES = Math.ceil(TEAM_PROTOCOL_V2_MAX_FILE_BYTES / MAX_STREAMS);
 const ACK_INTERVAL_BYTES = 1024 * 1024;
 const TRANSFER_RESUME_MILLISECONDS = 10 * 60_000;
 const STOPPED_WATCH_MILLISECONDS = 60_000;
