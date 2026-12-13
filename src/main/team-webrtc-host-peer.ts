@@ -182,6 +182,7 @@ import {
 } from "@openbot/contracts/team-protocol/voice-message-audio-v1";
 import {
   FILE_REQUEST_ID_CAPABILITY,
+  TAILNET_DOWNLOAD_CAPABILITY,
   type TeamProtocolV2CompatibilityRequest,
   type TeamProtocolV2InlineCompatibility,
 } from "@openbot/contracts/team-protocol/webrtc-framing";
@@ -365,7 +366,7 @@ export class TeamWebRtcHostPeer {
       join(options.transferDirectory, createHash("sha256").update(input.peerId).digest("hex")),
       undefined,
       (peerId) => peerId === this.#peerId && this.#localSessionToken !== null,
-      "both",
+      "offer",
     );
     this.#closeSession = options.closeSession ?? (() => Effect.void);
     this.#pathChanged = options.pathChanged ?? (() => undefined);
@@ -1143,6 +1144,7 @@ export class TeamWebRtcHostPeer {
               return answer;
             }
             const { transferId, size } = yield* this.#files.sendStream(peerId, {
+              allowDownload: input.client === "desktop" && peerCapabilities.has(TAILNET_DOWNLOAD_CAPABILITY),
               name,
               mimeType,
               body: response.body ?? [],

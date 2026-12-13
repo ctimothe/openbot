@@ -360,7 +360,7 @@ import { WEBHOOK_DOMAIN_CAPABILITY } from "./webhook-domain-v1";
 import { WEBHOOK_SENDER_FORMATS_CAPABILITY } from "./webhook-sender-formats-v1";
 import { WEBHOOK_SENDER_SECRET_CAPABILITY } from "./webhook-sender-secret-v1";
 import { WEBHOOK_TESTS_CAPABILITY } from "./webhook-tests-v1";
-import { FILE_REQUEST_ID_CAPABILITY } from "./webrtc-framing";
+import { FILE_REQUEST_ID_CAPABILITY, TAILNET_DOWNLOAD_CAPABILITY } from "./webrtc-framing";
 import { WHATSAPP_AGENT_CONNECTOR_CAPABILITY } from "./whatsapp-agent-connector-v1";
 import { WHATSAPP_CONNECTOR_CAPABILITY } from "./whatsapp-connector-v1";
 import { WHATSAPP_EVERY_MESSAGE_CAPABILITY } from "./whatsapp-every-message-v1";
@@ -1129,6 +1129,7 @@ const TEAM_CAPABILITY_REGISTRY = [
   [CUSTOM_PROVIDER_MODEL_SETTINGS_CAPABILITY, V10],
   [WORKFLOWS_CONCURRENCY_CAPABILITY, V10],
   [ROUTINE_CALENDAR_WORKFLOWS_CAPABILITY, V10],
+  [TAILNET_DOWNLOAD_CAPABILITY, V10],
 ] as const satisfies readonly (readonly [string, TeamCapabilityPlacement])[];
 
 export const TEAM_CURRENT_CAPABILITIES = TEAM_CAPABILITY_REGISTRY.map(([capability]) => capability);

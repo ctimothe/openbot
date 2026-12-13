@@ -4,6 +4,7 @@ import { TEAM_PROTOCOL_CAPABILITY_LIMITS } from "./capability-limits";
 import { decodeSyncClientMessage, type SyncClientMessage } from "./sync-v1";
 import { type WorkflowSpotControl, workflowSpotControl } from "./workflow-presence-v1";
 
+export const TAILNET_DOWNLOAD_CAPABILITY = "tailnet-download-v1";
 export const FILE_REQUEST_ID_CAPABILITY = "file-request-id-v1";
 
 export const TEAM_PROTOCOL_V2 = 2 as const;

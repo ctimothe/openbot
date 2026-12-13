@@ -28,6 +28,7 @@ export interface TcpUploadOffer {
   host: string;
   port: number;
   token: string;
+  streams?: number;
 }
 
 const TOKEN_BYTES = 32;
@@ -44,8 +45,8 @@ const RANGE_IDLE_MILLISECONDS = 60_000;
 const LISTENER_IDLE_MILLISECONDS = 5 * 60_000;
 const CONNECT_MILLISECONDS = 2_000;
 const READ_BYTES = 256 * 1024;
-export const MAX_STREAMS = 8;
-const STREAM_MIN_BYTES = 512 * 1024;
+export const MAX_STREAMS = 24;
+const STREAM_MIN_BYTES = 144 * 1024;
 
 export function tcpUploadsEnabled(environment: NodeJS.ProcessEnv = process.env): boolean {
   return environment.OPENBOT_LAG_TCP_UPLOAD !== "0";
@@ -88,7 +89,7 @@ export function parseTcpUploadOffer(
   if (!isString(host) || !network.allows(host)) return null;
   if (!isNumber(port) || !Number.isInteger(port) || port < 1 || port > 65_535) return null;
   if (!isString(token) || !TOKEN_PATTERN.test(token)) return null;
-  return { host, port, token };
+  return { host, port, token, ...(value.streams === MAX_STREAMS ? { streams: MAX_STREAMS } : {}) };
 }
 
 function jsonRecord(text: string): DynamicRecord | null {
@@ -135,10 +136,13 @@ export function tcpArrivalOf(fileAck: string, size: number): number | null {
 }
 
 // Contiguous ranges that cover [offset, size): one per connection.
-export function uploadRanges(offset: number, size: number): Array<{ start: number; end: number }> {
+export function uploadRanges(offset: number, size: number, streams = 8): Array<{ start: number; end: number }> {
   const remaining = size - offset;
   if (remaining <= 0) return [];
-  const count = Math.min(MAX_STREAMS, Math.max(1, Math.ceil(remaining / STREAM_MIN_BYTES)));
+  const count = Math.min(
+    streams,
+    Math.max(1, Math.ceil(remaining / (streams === MAX_STREAMS ? STREAM_MIN_BYTES : 512 * 1024))),
+  );
   return Array.from({ length: count }, (_, index) => ({
     start: offset + Math.floor((remaining * index) / count),
     end: offset + Math.floor((remaining * (index + 1)) / count),
@@ -184,7 +188,7 @@ export class TcpUploadListener {
     timer.unref?.();
     this.#tokens.set(token, { peerId, transferId, uses: 0, timer });
     this.#clearIdleClose();
-    return { host: address.host, port: address.port, token };
+    return { host: address.host, port: address.port, token, streams: MAX_STREAMS };
   }
 
   close(): void {
@@ -286,6 +290,7 @@ export class TcpUploadListener {
 // Client side: send [offset, size) over parallel connections and wait for every "ok" line,
 // which the host writes only after that range passed its chunk checks.
 export async function sendTcpUpload(input: {
+  accepted?: Map<number, Socket> | undefined;
   offer: TcpUploadOffer;
   offset: number;
   size: number;
@@ -316,10 +321,12 @@ export async function sendTcpUpload(input: {
   watchdog.unref?.();
   try {
     await Promise.all(
-      uploadRanges(input.offset, input.size).map((range) =>
-        sendRange({ ...input, ...range, sockets, touch }).catch((error: unknown) => {
-          fail(error instanceof Error ? error : new Error(String(error)));
-        }),
+      uploadRanges(input.offset, input.size, input.offer.streams).map((range) =>
+        sendRange({ ...input, ...range, sockets, touch, acceptedSocket: input.accepted?.get(range.start) }).catch(
+          (error: unknown) => {
+            fail(error instanceof Error ? error : new Error(String(error)));
+          },
+        ),
       ),
     );
   } finally {
@@ -337,11 +344,12 @@ function sendRange(input: {
   cancelled: () => boolean;
   sockets: Set<Socket>;
   touch: () => void;
+  acceptedSocket: Socket | undefined;
 }): Promise<void> {
   return new Promise((resolve, reject) => {
     let settled = false;
     let reply = "";
-    const socket = connect({ host: input.offer.host, port: input.offer.port });
+    const socket = input.acceptedSocket ?? connect({ host: input.offer.host, port: input.offer.port });
     input.sockets.add(socket);
     const finish = (error?: Error) => {
       if (settled) return;
@@ -362,17 +370,18 @@ function sendRange(input: {
     socket.on("close", () => finish(new Error("TCP upload closed before the host confirmed it.")));
     socket.on("data", (piece: Buffer) => {
       input.touch();
+      if (reply.length + piece.length > HEADER_LIMIT_BYTES) return finish(new Error("Invalid transfer reply."));
       reply += piece.toString("utf8");
       if (reply.includes("\n")) {
         if (reply.startsWith("ok\n")) finish();
         else finish(new Error("The host refused the TCP upload."));
       }
     });
-    socket.once("connect", () => {
+    const startWriting = () => {
       clearTimeout(connectTimer);
       input.touch();
       void (async () => {
-        socket.write(`${input.offer.token} ${input.start} ${input.end}\n`);
+        if (!input.acceptedSocket) socket.write(`${input.offer.token} ${input.start} ${input.end}\n`);
         for (let offset = input.start; offset < input.end; ) {
           if (settled) return;
           if (input.cancelled()) throw new Error("TCP upload cancelled.");
@@ -393,6 +402,80 @@ function sendRange(input: {
             });
         }
       })().catch((error: unknown) => finish(error instanceof Error ? error : new Error(String(error))));
-    });
+    };
+    if (input.acceptedSocket) {
+      socket.resume();
+      startWriting();
+    } else socket.once("connect", startWriting);
   });
+}
+
+// A download uses the same range writer, but only the desktop opens connections.
+// Each ticket has a dedicated listener. Reject repeated or unexpected ranges.
+export class DownloadSockets {
+  readonly #listener: TcpUploadListener;
+  readonly #sockets = new Map<number, Socket>();
+  readonly #ranges: Map<number, number>;
+  #ready: (() => void) | undefined;
+  #closed = false;
+  constructor(size: number, network: TcpUploadNetwork) {
+    this.#ranges = new Map(uploadRanges(0, size, MAX_STREAMS).map(({ start, end }) => [start, end]));
+    this.#listener = new TcpUploadListener(({ start, end, socket, head }) => {
+      if (this.#closed || head.length || this.#ranges.get(start) !== end || this.#sockets.has(start)) {
+        socket.destroy();
+        return;
+      }
+      this.#sockets.set(start, socket);
+      if (this.#sockets.size === this.#ranges.size) this.#ready?.();
+    }, network);
+  }
+  offer(peerId: string, transferId: string) {
+    return this.#listener.offer(peerId, transferId);
+  }
+  async accept(): Promise<Map<number, Socket>> {
+    if (this.#sockets.size !== this.#ranges.size)
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, CONNECT_MILLISECONDS);
+        this.#ready = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+      });
+    if (
+      this.#closed ||
+      this.#sockets.size !== this.#ranges.size ||
+      [...this.#sockets.values()].some((s) => s.destroyed)
+    )
+      throw new Error("Incomplete download connections.");
+    return this.#sockets;
+  }
+  close() {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#ready?.();
+    this.#listener.close();
+    for (const socket of this.#sockets.values()) socket.destroy();
+  }
+}
+
+export function connectDownload(
+  offer: TcpUploadOffer,
+  peerId: string,
+  transferId: string,
+  size: number,
+  receive: (connection: TcpUploadConnection) => void,
+) {
+  for (const { start, end } of uploadRanges(0, size, offer.streams)) {
+    const socket = connect({ host: offer.host, port: offer.port });
+    socket.on("error", () => socket.destroy());
+    socket.setNoDelay(true);
+    const timer = setTimeout(() => socket.destroy(), CONNECT_MILLISECONDS);
+    socket.once("close", () => clearTimeout(timer));
+    socket.once("connect", () => {
+      clearTimeout(timer);
+      socket.setTimeout(RANGE_IDLE_MILLISECONDS, () => socket.destroy());
+      socket.write(`${offer.token} ${start} ${end}\n`);
+      receive({ peerId, transferId, start, end, socket, head: Buffer.alloc(0) });
+    });
+  }
 }
