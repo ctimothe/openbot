@@ -35,6 +35,7 @@ import { useAuth } from "../account/account-context";
 import { useAgentTasks } from "../agent-tasks/agent-tasks-context";
 import { useAgentReadTracking } from "../agents/agent-read-tracking";
 import { attentionKey } from "../agents/agent-runtime-snapshot";
+import { markAgentSending, settleAgentSend } from "../agents/agent-sends";
 import { useAgents } from "../agents/agents-context";
 import { useChannels } from "../channels/channels-context";
 import { useServers } from "../servers/servers-context";
@@ -1252,6 +1253,7 @@ const Conversation = createSimpleContext({
       const analytics = desktopAnalytics.scope();
       const properties = analyticsAgentProperties(agentId);
       const attachmentKinds = takeAttachmentKinds(attachmentDraftIds);
+      let sendToken: number | undefined;
       try {
         const input = {
           agentId,
@@ -1262,7 +1264,18 @@ const Conversation = createSimpleContext({
           ...(voiceRecordingDraftId ? { voiceRecordingDraftId } : {}),
         };
         noteAgentRequest(serverId, agentId);
+        sendToken = markAgentSending(serverId, agentId);
         const receipt = await conversationPort().agent.sendMessage(input, serverId);
+        settleAgentSend(
+          serverId,
+          agentId,
+          sendToken,
+          receipt.deliveries.some(
+            (delivery) =>
+              delivery.recipientAgentId === agentId &&
+              (delivery.status === "starting" || delivery.status === "running" || delivery.status === "queued"),
+          ),
+        );
         const errorKey = agentConversationKey(serverId, agentId);
         setUiErrors((current) => ({ ...current, [errorKey]: [] }));
         analytics.track("message_send", {
@@ -1282,6 +1295,7 @@ const Conversation = createSimpleContext({
         });
         return { messageId };
       } catch (error) {
+        if (sendToken !== undefined) settleAgentSend(serverId, agentId, sendToken, false);
         analytics.track("message_send", {
           ...(properties ?? {}),
           channel: "agent",
