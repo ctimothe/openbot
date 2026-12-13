@@ -47,6 +47,7 @@ import { hasTeamProtocolV10Lists, TEAM_PROTOCOL_V10 } from "@openbot/contracts/t
 import { decodeTeamProtocolV10WebRtcHttpResponse } from "@openbot/contracts/team-protocol/v10-webrtc-adapter";
 import {
   FILE_REQUEST_ID_CAPABILITY,
+  TAILNET_DOWNLOAD_CAPABILITY,
   TEAM_PROTOCOL_V2_INITIAL_SYNC_LIMIT,
 } from "@openbot/contracts/team-protocol/webrtc-framing";
 import { WORKFLOW_SPOT_CONTROL, type WorkflowSpotControl } from "@openbot/contracts/team-protocol/workflow-presence-v1";
@@ -348,7 +349,7 @@ export class TeamWebRtcClientTransport extends EventEmitter<TeamWebRtcClientTran
       options.transferDirectory,
       undefined,
       (peerId) => this.#active.get(peerId)?.connected === true,
-      "both",
+      "request",
     );
     options.bridge.on("connected", this.#onConnected);
     options.bridge.on("disconnected", this.#onDisconnected);
@@ -673,7 +674,9 @@ export class TeamWebRtcClientTransport extends EventEmitter<TeamWebRtcClientTran
         const capabilityLists = teamCapabilityLists(
           capabilityProtocol,
           teamCapabilitiesForProtocol(capabilityProtocol).filter(
-            (capability) => capability !== FILE_REQUEST_ID_CAPABILITY,
+            (capability) =>
+              capability !== FILE_REQUEST_ID_CAPABILITY &&
+              (capability !== TAILNET_DOWNLOAD_CAPABILITY || this.#files.canDownloadDirectly()),
           ),
         );
         const capabilityListKey = teamCapabilityListKey(capabilityLists.capabilities, capabilityLists.absent);
@@ -2167,7 +2170,10 @@ function holdEarlyEvent(active: ActiveHost, data: string): boolean {
 
 const INLINE_AUTH_CAPABILITY_LISTS = teamCapabilityLists(
   TEAM_PROTOCOL_V10,
-  teamCapabilitiesForProtocol(TEAM_PROTOCOL_V10).filter((capability) => capability !== FILE_REQUEST_ID_CAPABILITY),
+  teamCapabilitiesForProtocol(TEAM_PROTOCOL_V10).filter(
+    // The tailnet download listener may not be ready yet; requests add it once it is.
+    (capability) => capability !== FILE_REQUEST_ID_CAPABILITY && capability !== TAILNET_DOWNLOAD_CAPABILITY,
+  ),
 );
 const INLINE_AUTH_CAPABILITY_LIST_KEY = teamCapabilityListKey(
   INLINE_AUTH_CAPABILITY_LISTS.capabilities,
