@@ -10,6 +10,7 @@ import {
   isTailnetAddress,
   parseTcpUploadOffer,
   requestsTcpUpload,
+  type TcpUploadMode,
   type TcpUploadNetwork,
   tcpUploadOfferOf,
   uploadRanges,
@@ -100,7 +101,13 @@ afterEach(async () => {
   await Promise.all(directories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })));
 });
 
-async function upload(options: { hostNetwork: TcpUploadNetwork; clientMode: "request" | "off" }) {
+async function upload(options: {
+  hostNetwork: TcpUploadNetwork;
+  clientMode: TcpUploadMode;
+  hostMode?: TcpUploadMode;
+  download?: boolean;
+  size?: number;
+}) {
   const directory = await mkdtemp(join(tmpdir(), "tcp-upload-"));
   directories.push(directory);
   const hostBridge = new FakeBridge();
@@ -112,7 +119,7 @@ async function upload(options: { hostNetwork: TcpUploadNetwork; clientMode: "req
     join(directory, "host"),
     undefined,
     undefined,
-    "offer",
+    options.hostMode ?? "offer",
     options.hostNetwork,
   );
   const client = new TeamWebRtcFileTransfer(
@@ -125,17 +132,30 @@ async function upload(options: { hostNetwork: TcpUploadNetwork; clientMode: "req
   );
   host.setPeerAuthenticated("peer", true);
   client.setPeerAuthenticated("peer", true);
-  const bytes = new Uint8Array(3 * 1024 * 1024 + 12_345);
+  const bytes = new Uint8Array(options.size ?? 3 * 1024 * 1024 + 12_345);
   for (let index = 0; index < bytes.length; index += 1) bytes[index] = (index * 31) % 251;
+  const [sender, receiver, senderBridge] = options.download ? [host, client, hostBridge] : [client, host, clientBridge];
+  const sent: number[] = [];
+  const received: number[] = [];
+  const watch = receiver.watchIncoming("peer", bytes.byteLength, (value) => received.push(value));
   try {
     const transferId = await Effect.runPromise(
-      client.send("peer", { name: "photo.png", mimeType: "image/png", bytes }),
+      sender.send("peer", {
+        name: "photo.png",
+        mimeType: "image/png",
+        bytes,
+        onProgress: (value) => sent.push(value),
+      }),
     );
-    const received = await Effect.runPromise(host.receive("peer", transferId, 10_000));
-    const stored = await readFile(received.path);
+    const file = await Effect.runPromise(receiver.receive("peer", transferId, 10_000));
+    watch.end(transferId);
+    const stored = await readFile(file.path);
     return {
       matches: createHash("sha256").update(stored).digest("hex") === createHash("sha256").update(bytes).digest("hex"),
       clientBinaryFrames: clientBridge.binaryFrames,
+      senderBinaryFrames: senderBridge.binaryFrames,
+      sent,
+      received,
     };
   } finally {
     await Effect.runPromise(client.stop());
@@ -175,4 +195,34 @@ describe("tcp upload fast path", () => {
     expect(result.matches).toBe(true);
     expect(result.clientBinaryFrames).toBeGreaterThan(0);
   });
+
+  it("reports rising progress on both sides, several steps per file", async () => {
+    const result = await upload({ hostNetwork: loopback(), clientMode: "request" });
+    expect(result.matches).toBe(true);
+    const size = 3 * 1024 * 1024 + 12_345;
+    for (const values of [result.sent, result.received]) {
+      expect(values.at(-1)).toBe(size);
+      expect(values.every((value, index) => index === 0 || value > (values[index - 1] ?? 0))).toBe(true);
+    }
+    expect(result.sent.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it("sends host downloads over TCP when both sides run both directions", async () => {
+    const result = await upload({ hostNetwork: loopback(), clientMode: "both", hostMode: "both", download: true });
+    expect(result.matches).toBe(true);
+    expect(result.senderBinaryFrames).toBe(0);
+    expect(result.received.at(-1)).toBe(3 * 1024 * 1024 + 12_345);
+  });
+
+  it("keeps host downloads on WebRTC for a client that only asks", async () => {
+    const result = await upload({ hostNetwork: loopback(), clientMode: "request", hostMode: "both", download: true });
+    expect(result.matches).toBe(true);
+    expect(result.senderBinaryFrames).toBeGreaterThan(0);
+  });
+
+  it("does not give up on a range that waits behind earlier ranges", async () => {
+    const result = await upload({ hostNetwork: loopback(), clientMode: "request", size: 24 * 1024 * 1024 });
+    expect(result.matches).toBe(true);
+    expect(result.clientBinaryFrames).toBe(0);
+  }, 25_000);
 });

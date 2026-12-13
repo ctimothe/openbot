@@ -42,6 +42,7 @@ const MAIN_LOG_PREFIXES = [
   "signal-ingress",
   "drain-scheduler",
   "linux-gpu",
+  "team-file-transfer",
 ] as const;
 
 export function startMainLog(logsDirectory: string): void {
