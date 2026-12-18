@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 // @ts-check
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const USAGE = `Usage:
   openbot-cli list [--json]
@@ -47,10 +49,20 @@ class CliError extends Error {
   }
 }
 
+function macAppName() {
+  try {
+    const plist = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "Info.plist"), "utf8");
+    return /<key>CFBundleName<\/key>\s*<string>([^<]+)<\/string>/u.exec(plist)?.[1] ?? "OpenBot";
+  } catch {
+    return "OpenBot";
+  }
+}
+
 function automationDir() {
   const override = process.env.OPENBOT_AUTOMATION_DIR;
   if (override) return override;
-  if (process.platform === "darwin") return join(homedir(), "Library", "Application Support", "OpenBot", "automation");
+  if (process.platform === "darwin")
+    return join(homedir(), "Library", "Application Support", macAppName(), "automation");
   if (process.platform === "win32")
     return join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "OpenBot", "automation");
   return join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "OpenBot", "automation");

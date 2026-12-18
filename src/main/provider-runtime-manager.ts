@@ -147,10 +147,10 @@ export interface ProviderRuntimeManagerOptions {
   ) => Effect.Effect<void, ProviderRuntimeFailure>;
 }
 
-export function providerRuntimeRoot(input: { appData: string; userDataOverride: string }): string {
+export function providerRuntimeRoot(input: { appData: string; appName?: string; userDataOverride: string }): string {
   const override = input.userDataOverride.trim();
   if (override) return join(resolve(override), "provider-runtimes");
-  return join(input.appData, "OpenBot", "provider-runtimes");
+  return join(input.appData, input.appName ?? "OpenBot", "provider-runtimes");
 }
 
 export class ProviderRuntimeManager extends EventEmitter<ProviderRuntimeManagerEvents> {

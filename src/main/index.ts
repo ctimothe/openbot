@@ -50,6 +50,7 @@ import { perfTime } from "../backend/perf-probe-hooks";
 import { OWNER_NOTIFICATION_KEY } from "./agent-notification-level-store";
 import { watchAppArchive } from "./app-archive-watch";
 import { readAppVariant, resolveAppIconPath, resolveLogoColorIconPath, resolveMenuBarIconPath } from "./app-icon";
+import { mainAppName } from "./app-identity";
 import { readSavedAppearance, readSavedTransparentWindow } from "./appearance-service";
 import { removeAppImageLaunchEnvironment } from "./appimage-runtime-environment";
 import {
@@ -356,7 +357,7 @@ if (commandLineUserDataDirectory) {
     ),
   );
 }
-app.setName("OpenBot");
+app.setName(mainAppName({ packagedName: app.getName(), isPackaged: app.isPackaged, platform: process.platform }));
 const systemTimezone =
   serverMode || hostedServer || localServerChild
     ? applyServerTimezone(join(app.getPath("userData"), SERVER_TIMEZONE_PREFERENCE_FILE), process.env)

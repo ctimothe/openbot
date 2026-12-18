@@ -1,16 +1,26 @@
 #!/usr/bin/env node
 import { createHash, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
+function macAppName() {
+  try {
+    const plist = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "..", "..", "Info.plist"), "utf8");
+    return /<key>CFBundleName<\/key>\s*<string>([^<]+)<\/string>/u.exec(plist)?.[1] ?? "OpenBot";
+  } catch {
+    return "OpenBot";
+  }
+}
+
 function profile() {
-  if (process.platform === "darwin") return join(homedir(), "Library", "Application Support", "OpenBot");
+  if (process.platform === "darwin") return join(homedir(), "Library", "Application Support", macAppName());
   if (process.platform === "win32")
     return join(process.env.APPDATA ?? join(homedir(), "AppData", "Roaming"), "OpenBot");
   return join(process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config"), "OpenBot");

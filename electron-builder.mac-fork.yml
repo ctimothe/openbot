@@ -1,0 +1,10 @@
+extends: ./electron-builder.yml
+appId: uz.lexanalyticsgroup.openbot.fork
+productName: OpenBot (fork)
+extraMetadata:
+  productName: OpenBot (fork)
+publish: null
+mac:
+  identity: null
+  notarize: false
+  target: dir
